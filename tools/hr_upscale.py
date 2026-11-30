@@ -235,7 +235,10 @@ def process(model, path, ui=False):
     alpha = a[..., 3]
     levels = np.unique(rgba8[..., 3])
     ty, tx = tiles(a, 0), tiles(a, 1)
-    rgb_in = bleed(a[..., :3], alpha) if levels.size > 1 else a[..., :3]
+    # the colour under zero alpha stays exactly as stored: in many of the game's textures alpha is a mask (shine,
+    # reflection) and that colour is drawn opaque (the zombies, guns, brick and concrete walls); filling it from the
+    # neighbours (bleed) wrecked them
+    rgb_in = a[..., :3]
     if mode == "smooth":  # no model: a smooth enlargement held to the original
         rgb = consistent(up_smooth(rgb_in, ty, tx), rgb_in, ty, tx)
         al = alpha[..., None] if levels.size > 1 else None

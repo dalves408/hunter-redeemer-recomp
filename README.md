@@ -149,7 +149,14 @@ each drawn menu as a BMP there, for checking the menus without a screen capture.
   in the game files to `texturepack/` (as stored, PNG previews, and `index.csv` with each one's replacement key and
   pack name); `match_dumps.py` adds what a dump of the running game shows (keys of converted BMP/TGA images, and
   the textures the game builds itself). See `texturepack/README.md`. Hi-res pack: `prepare_upscale.py` gathers one
-  PNG per texture, `hr_upscale.py` (a CUDA graphics card) makes them 4x, `hr_make_dds.ps1` makes BC7 DDS.
+  PNG per texture, `hr_upscale.py` (a CUDA graphics card) makes them 4x, `hr_make_dds.ps1` makes BC7 DDS. The colour
+  under zero alpha is kept exactly as stored: in many of the game's textures alpha is a mask (shine, reflection) and
+  that colour is drawn opaque. Character skins, held weapons and one-off environment pictures (signs, crates, reliefs,
+  doors, vehicles) are recreated at 8x rather than upscaled: `hr_recreate.py --scale 8` repaints each with SDXL
+  (RealVisXL V5.0 and a tile ControlNet, on a rented 24 GB GPU) in two passes, a free 4x repaint (strength 0.8) and an
+  8x detail pass (0.35), holding every 2 x 2 texel block to the original's colour and keeping the layout and alpha.
+  What each texture shows is in `hr_char_prompts.json` and `hr_env_prompts.json`; signs and lettering get a gentler
+  repaint, and skies, water and plain glass stay 4x.
 - Texture keys until the pack is complete: while a pack is installed, the game records every texture it uses that
   the pack has no image for in `textures\seen_keys.txt` beside it, with a fingerprint of the converted (BMP/TGA)
   ones, and writes the list into each start's log as `[TEX-KEY] HRT1` lines. `python -I tools/merge_texture_keys.py

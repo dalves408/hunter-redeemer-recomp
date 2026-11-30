@@ -400,6 +400,7 @@ struct DrawTextures {
     ID3D11Resource* res[4] = {};
     DXGI_FORMAT fmt[4] = {};
     uint32_t levels[4] = {1, 1, 1, 1};
+    uint32_t guest_w[4] = {};   // the game's own texture width (a hi-res pack image is wider), 0 for a target
     bool rt[4] = {};            // stage samples a render target
     float k[4] = {1, 1, 1, 1};  // Extension::Sample's k
     float wide[4] = {};         // host texels per console texel of a target read into a smaller one, 0 otherwise
@@ -2038,6 +2039,7 @@ ID3D11ShaderResourceView* D3D11Backend::BindGuestTexture(const State& s, int sta
     stages.fmt[stage] = drawn.fmt;
     stages.levels[stage] = drawn.levels;
     stages.res[stage] = drawn.res.Get();
+    stages.guest_w[stage] = d.width;
     if (fi.depth) info.shadow = ShadowDepthKind(d.format);
     if (ext_) ext_->Sampled(d, nullptr, tx.flags, info);
     return drawn.srv.Get();
@@ -2103,6 +2105,7 @@ ID3D11ShaderResourceView* D3D11Backend::BindTexture(const State& s, int stage, D
     stages.fmt[stage] = kBgra;
     stages.levels[stage] = 1;
     stages.res[stage] = nullptr;
+    stages.guest_w[stage] = 0;
     TextureDesc d;
     if (!s.textures[size_t(stage)] || !Describe(s.textures[size_t(stage)], d)) return nullptr;
     const FormatInfo& fi = Format(d.format);
@@ -3007,16 +3010,9 @@ void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         const Target* bt = bound_rt_ ? bound_rt_ : bound_ds_;
         // the background is the mesh drawn with the menus' 512 x 512 art (the title menu and the character select);
         // the rings, glyph columns and logo use 256 x 256 and smaller, and their corners may cross the edge as they
-        // move, so they are never extended
-        bool art = false;
-        if (stages.res[0] && !stages.rt[0]) {
-            ComPtr<ID3D11Texture2D> tex;
-            if (SUCCEEDED(stages.res[0]->QueryInterface(IID_PPV_ARGS(&tex)))) {
-                D3D11_TEXTURE2D_DESC td;
-                tex->GetDesc(&td);
-                art = td.Width >= 512;
-            }
-        }
+        // move, so they are never extended. The game's own size, not the host texture's: with the hi-res pack the
+        // 256 x 256 rings are 1024 wide on the GPU and were extended (their edges flickered again)
+        bool art = stages.res[0] && !stages.rt[0] && stages.guest_w[0] >= 512;
         edge_draw_ = menu_wide_ > 1.001f && bt && ScreenSized(*bt) && !a.pretransformed &&
                      k.topo == uint32_t(Topology::Triangles) && art;
         k.edge = edge_draw_;
