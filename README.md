@@ -1,0 +1,178 @@
+# Hunter: The Reckoning - Redeemer - XBE Recomp
+
+An unofficial native Windows port of the original Xbox game *Hunter: The Reckoning - Redeemer* (Vivendi / High Voltage,
+2003), made by statically recompiling its `default.xbe` to x64 C++ with the
+[Xbox XBE Recomp](https://github.com/TGP482/XboxXBE-Recomp) SDK (copied into `sdk/` and changed here).
+
+> [!NOTE]
+> No game assets are included. Players use their own copy of the game: the Xbox disc (USA), as a disc image (.iso,
+> .xiso) or a folder of its files. This project is not affiliated with or endorsed by the game's publishers.
+
+## Features
+
+- Runs natively on Windows 10 and 11 (64-bit): one executable, nothing to install beside it, nothing compiled on your PC
+- **Render scale** 1x (the Xbox's 480 lines) to 5x, SMAA Ultra anti-aliasing, anisotropic filtering
+- **True widescreen** (16:9, 16:10, 21:9): gameplay drawn wide with the game's own cameras widened, the HUD kept in
+  shape; the main menu filled edge to edge; movies and menus framed without stretching
+- **Frame rate** 30, 60, screen refresh or uncapped; VSync; fullscreen or a movable window (F11 or Alt+Enter)
+- Gamepads through SDL3 (Xbox, PlayStation, Switch; hot plug, rumble), or keyboard and mouse
+- In-game **F1** settings and **Config.exe** outside the game, in the look of the game's own menus
+- Shaders built ahead of play, so no scene stutters compiling them
+- An optional **4x hi-res texture pack** (BC7), upscaled from the game's own textures with their alpha, gradients and
+  colours kept, and text kept crisp
+
+## Installing
+
+1. Download `HunterRedeemer-Setup-<version>.exe` from [Releases](../../releases) and run it.
+2. Pick a folder you can write to (the default is `C:\Games\Hunter Redeemer`; not Program Files: the game keeps its
+   saves and settings beside itself).
+3. Point Setup at your disc image or game folder. It checks `default.xbe` and every file, then copies them.
+4. Optional: tick **Install the hi-res texture pack** (about 710 MB download). Later, the
+   `HunterRedeemer-HiRes-Textures-<n>-Setup.exe` adds it to an installed game. Either one uses `texture-01.bin`
+   from beside it instead of downloading, when it is there.
+
+Or add it to [Recomp Launcher](https://recomplauncher.com) with the `HunterRedeemer-v<version>-Windows-x64.zip`.
+
+## Technical details
+
+| | |
+|---|---|
+| Title | `Hunter: Redeemer`, title ID `5655002D`, region USA, built 2003-10-08 (`Hunter_2_XBox.exe`) |
+| XBE | `default.xbe`, SHA-1 `2a63ac32ed2343d4e33219b27131685f55dbd92d`, entry `0xE4260` |
+| XDK | 5558 (all nine libraries), Bink linked into `.text` |
+| Program | **One executable**, `HunterRedeemer.exe`: the recompiled code and the C runtime are linked in |
+| Renderer | **Direct3D 11** (feature level 11.0), SMAA Ultra anti-aliasing, the game's own 4:3 shape (never stretched) |
+| Input | **SDL3** gamepads (Xbox, PlayStation, Switch; hot plug, rumble), plus keyboard as controller 1 |
+| Audio | XAudio2 (the SDK's DirectSound implementation) |
+| Menus | **Esc** quit and **F1** settings, as in RedCard 2003 |
+
+## Status
+
+**Playable into the first level**: intro movies, main menu, character select and in-game play with keyboard or
+gamepad. See [docs/STATUS.md](docs/STATUS.md) for what was verified, what was fixed and what is next.
+
+## Shipping
+
+The packages, built by `scripts\build_installer.ps1` (the texture ones once a pack is built), following RedCard 2003's
+release:
+
+| Package | What it holds |
+|---|---|
+| `HunterRedeemer-Setup-<version>.exe` (Inno Setup) | Installs `HunterRedeemer.exe`, `Config.exe` (the settings outside the game, with its own Start menu shortcut), the icon and `recomplauncher.json`, then copies the game files from the player's disc image or folder into `assets\` with `hunter_import.exe` (run from Setup, not installed). An update keeps the game files and saves. |
+| `HunterRedeemer-v<version>-Windows-x64.zip` (Recomp Launcher) | `HunterRedeemer.exe`, `hunter_import.exe`, the icon and `recomplauncher.json`. The launcher runs `hunter_import --prepare <disc> {install}/assets`, then the game. |
+| `HunterRedeemer-HiRes-Textures-<n>-Setup.exe` | The hi-res texture pack on its own, for a game already installed (finds it beside itself, where the game Setup installed it, or asks). |
+| `texture-01.bin` ... (the `textures-<n>` release) | The hi-res texture pack, as Auto Modellista Recomp ships its own: 7z parts under 2 GB, on a prerelease of [dalves408/hunter-redeemer-recomp](https://github.com/dalves408/hunter-redeemer-recomp) so the update check never sees it. |
+
+The texture pack is an optional task in the game Setup (unticked, ticked when the parts are beside Setup) and the
+whole job of the texture Setup. Both use the parts beside them or download them with `hunter_texture_download.exe`
+(`installer/texture_download.c`: WinHTTP, resumable into `downloads\` beside the game, each part checked against the
+size and SHA-256 pinned in `installer/texture_payload.iss`), extract them into a staging folder, check every file
+against the pack's `manifest.txt` and only then swap it in as `textures\replacement` (`installer/texture_download_code.iss`;
+`/HIRES=yes`, `/REPAIRTEXTURES=1` and `/KEEPTEXTUREBIN=1` for silent installs). `python -I installer/build_texture_pack.py
+--revision <n>` packs `texturepack/hires/pack` into `out/texture-release/revision-<n>/` and writes the pins; later
+revisions can ship as a small update (`--patch-from`). The launcher's manifest has the Hi-res textures setting, an
+action that opens the texture folder and one that deletes kept downloads.
+
+`hunter_import.exe` checks `default.xbe` against this build's SHA-256 and every file's size (`installer/manifest.h`,
+from `installer/gen_manifest.py`), writes to a staging folder and swaps it in, so a failed copy never leaves half a
+game. Its exit codes: 2 not found, 3 not an Xbox disc image, 4 wrong game or version, 5 missing or damaged files,
+6 cannot write. Nothing is ever compiled on the player's PC.
+
+## Building
+
+Requires Visual Studio 2022 (or its Build Tools) with **C++ Clang tools for Windows** and **C++ CMake tools**, Python
+3, and Inno Setup 6 for the installer.
+
+1. Put the extracted disc in `assets/`: `python -I tools/xiso.py "<image>.iso" extract assets`.
+2. `.\scripts\build.ps1` builds `out\build\release\HunterRedeemer.exe` and `Config.exe`. The first build
+   recompiles the XBE (`generated/game`) and compiles it into the exe.
+3. `.\scripts\build_installer.ps1 -AppVersion 1.0.0` makes both packages in `installer\Output`.
+
+The exe finds `assets/` beside it or in any folder above it. Settings are in `settings.toml`, logs in `logs\`, saves
+in `hdd\E\UDATA\5655002d`, all beside the exe.
+
+## Controls
+
+Gamepads go through SDL3. With **Keyboard controls** on (the default), the keyboard is controller 1 while the window
+has focus:
+
+| Xbox | Keyboard / mouse |
+|---|---|
+| Left stick | W A S D |
+| Right stick | Arrow keys |
+| A / B / X / Y | Space / Q or Backspace / E / R |
+| Black / White | C / F |
+| Left / right trigger | Right mouse or Left Shift / left mouse or Left Ctrl |
+| D-pad | I K J L |
+| Start / Back | Enter / Tab |
+| Left / right stick click | Z / X or middle mouse |
+
+**F11** or **Alt+Enter** switches between fullscreen and windowed (saved). Windowed is a movable, resizable window
+that fits the screen's work area, at the screen's shape, unless `width` and `height` in `settings.toml` set a size that
+fits.
+
+**Esc** asks "Do you want to quit?". **F1** (or Back + Start on a gamepad) opens the settings, in two tabs (Tab,
+Page Up/Down or the triggers switch them):
+
+- **VIDEO**: render scale (1x, the Xbox's 480 lines, to 5x), display mode (Windowed or Fullscreen), widescreen (on by
+  default: gameplay is drawn as wide as the screen, at full sharpness, the game's own cameras widened so more shows at
+  the sides and the HUD kept 4:3 in the middle; in-engine cutscenes, drawn 16:9 in the console's 4:3 frame, are cut
+  to that band to fill the screen; movies, the legal screens, menus and the character select stay 4:3, cut only to
+  the picture inside any black borders; `src/game/hooks.cpp`, `HudSqueeze` and `MeasurePicture` in
+  `sdk/runtime/gpu/d3d11.cpp`), VSync, frame rate
+  (30, 60, Screen refresh, Uncapped), anti-aliasing (Off or SMAA Ultra), anisotropic filtering, hi-res textures (when a
+  pack is installed).
+- **CONTROLS**: keyboard and mouse on or off, vibration, and the key list.
+
+The game pauses and goes quiet while a menu is open; changes apply at once and are saved. **Config.exe** shows the
+same settings outside the game (keyboard or mouse) and starts the game with PLAY. `XBE_MENU_SHOT=<dir>` saves
+each drawn menu as a BMP there, for checking the menus without a screen capture.
+
+## Layout
+
+- `config/game.toml`: the recompiler's input for this XBE: sections, XDK symbols (from `xbe_symbols` with the 5849
+  signatures, plus hand-found entries at the end of `[symbols]`) and data.
+- `sdk/`: the SDK, with this project's changes (listed in docs/STATUS.md): the D3D11 renderer and SMAA
+  (`runtime/gpu/d3d11.cpp`, `smaa.cpp`, `external/smaa`), the code linked into the exe, keyboard input, the menus'
+  hooks, and the XDK 5558 data in `xdk/5558/`.
+- `src/common/`: the game's info, the Esc / F1 menus (`overlay.cpp`) and their look, shared with Config.exe
+  (`hunter_ui.cpp`). `src/config/`: Config.exe. `src/game/`: hooks into the game's code.
+- `installer/`: the Inno Setup script, `hunter_import.c` and its manifest. `scripts/`: the build and packaging.
+- `resources/`: the icon and the menus' art, made by `art/make_icons.py` and `art/make_ui.py` from the USA Xbox
+  cover and Prima's strategy guide (scans in `art/source/`, not in the repository; the scripts write the 20 icon
+  choices to `art/icons/`, number 19 is the one in use). `installer/art/`: Setup's side, corner and background images.
+- Not in the repository: the game files (`assets/`), the recompiled code (`generated/`), the extracted and upscaled
+  textures (`texturepack/`), `installer/shader_keys.bin` (it can hold the game's shader programs) and builds.
+  `python -I tools/audit_repo.py` checks what git would publish.
+- `tools/`: disc and XBE tools (`xiso.py`, `xbeinfo.py`, `xbedis.py`, `oovpa_scan.py`, `crashsite.py`) and
+  `tools/win/env.cmd`. Textures: `jam.py` reads the game's .jam archives; `extract_textures.py` writes every texture
+  in the game files to `texturepack/` (as stored, PNG previews, and `index.csv` with each one's replacement key and
+  pack name); `match_dumps.py` adds what a dump of the running game shows (keys of converted BMP/TGA images, and
+  the textures the game builds itself). See `texturepack/README.md`. Hi-res pack: `prepare_upscale.py` gathers one
+  PNG per texture, `hr_upscale.py` (a CUDA graphics card) makes them 4x, `hr_make_dds.ps1` makes BC7 DDS.
+- Texture keys until the pack is complete: while a pack is installed, the game records every texture it uses that
+  the pack has no image for in `textures\seen_keys.txt` beside it, with a fingerprint of the converted (BMP/TGA)
+  ones, and writes the list into each start's log as `[TEX-KEY] HRT1` lines. `python -I tools/merge_texture_keys.py
+  <logs or seen_keys.txt>` matches them to the extracted images still without a key, fills in `texturepack/index.csv`,
+  and moves their upscaled DDS from `texturepack/hires/pending/` into `texturepack/hires/pack/` under the name the game
+  looks for; it lists the keys no extracted image matches (those need a dump).
+
+## Debugging
+
+- Shaders, as in Halo 2 Insignia's builder: every shader the game needs is recorded as a key (what it is generated
+  from) in `shader_keys_local.bin` beside the exe, and compiled shaders are kept in `shaders.cache`. At each start the
+  game builds every key in the shipped `shader_keys.bin` and its own list that the cache lacks, on up to 8 threads;
+  with 20 or more to build it waits behind a "PREPARING SHADERS" panel (about a second for 235). Without this, a
+  level's first seconds froze compiling (an in-engine cutscene's picture then trailed its sound). The log lists this
+  PC's keys the shipped list lacks as `[SHADER-KEY] HRK1` lines; `python -I scripts/merge_shader_keys.py <logs or
+  shader_keys_local.bin>` adds them to `installer/shader_keys.bin` for the next release.
+- `XBE_CAPTURE_DIR=<dir>`: F3 saves the next frame's draws and targets there (`final.bmp` is what the game drew). F3
+  also writes every guest thread's registers and stack to the log.
+- `Config.exe --shot <file.bmp> [controls]` draws its window to a BMP without showing it.
+- `XBE_D3D11_DEBUG=1`: the D3D11 debug layer (needs the Graphics Tools optional feature).
+- `XBE_PERF=1`: per-second frame statistics, debug builds only (release builds drop info lines; hooks should log with
+  `LOGR`).
+- `python -I tools/crashsite.py out/build/release/CrashDumps/<dump>.dmp` with the exe names the guest function a crash
+  happened in.
+- `python -I sdk/tools/symbols/xbe2pe.py config/game.toml redeemer.exe` writes a flat PE with the symbols as exports,
+  for Ghidra or `llvm-objdump`.

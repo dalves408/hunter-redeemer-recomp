@@ -1,0 +1,5 @@
+// the executable's icon (Explorer, taskbar, shortcuts) and the menus' art (src/common/hunter_ui.cpp)
+#include "../src/common/ui_resources.h"
+IDI_ICON1 ICON "hunter_redeemer.ico"
+IDB_UI_STRIP BITMAP "ui_strip.bmp"
+IDB_UI_GLYPH BITMAP "ui_glyph.bmp"

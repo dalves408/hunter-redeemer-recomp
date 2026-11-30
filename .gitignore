@@ -1,0 +1,49 @@
+# build
+/out/
+/build/
+*.zip
+*.pdb
+*.exe
+*.obj
+*.o
+
+# recompiled code, derived from the game
+/generated/
+
+# user's own game files
+/assets/
+
+# runtime files
+settings.toml
+/logs/
+/hdd/
+/CrashDumps/
+
+# editors
+.vs/
+.vscode/
+.idea/
+
+# Local temporary folder
+.local
+
+# build logs
+/out-*.log
+
+# installers and packs made by scripts\build_installer.ps1 and installer\build_texture_pack.py
+/installer/Output/
+
+# textures extracted from the game files and their upscales: derived from the game, shipped only as release parts
+/texturepack/
+
+# the cover and strategy guide scans the art is made from, the icon choices and previews
+/art/source/
+/art/icons/
+/art/*_preview.png
+
+# Python
+__pycache__/
+*.pyc
+
+# the shader keys players' games recorded: they can hold the game's own vertex shader programs (ships in Setup)
+/installer/shader_keys.bin

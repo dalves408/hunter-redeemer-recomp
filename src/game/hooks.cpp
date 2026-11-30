@@ -1,0 +1,178 @@
+// Hooks for Hunter: The Reckoning - Redeemer's default.xbe (title 5655002D, XDK 5558, built 2003-10-08).
+// A strong definition replaces the recompiled function at that address, for example:
+//
+// X86_EXTERN_FUNC(__imp__sub_00012345);
+// X86_FUNC(sub_00012345) {
+//     __imp__sub_00012345(ctx, base);  // the original
+// }
+//
+// Log from hooks with LOGR or LOGE: release builds drop LOGI and LOGW.
+//
+// Addresses worth knowing: main 0x9DEF0 (frame loop at 0x9DF60), the intro movie loop 0x71C00 (BinkWait 0x21B3D0,
+// frame draw and swap 0x71810), the renderer's swap method 0x1AF6F0.
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+
+#include "app/app.h"
+#include "core/log.h"
+#include "xdk/hle.h"
+
+// --- widescreen (settings: widescreen) -------------------------------------------------------------------------------
+//
+// The game's camera (constructor 0x1513E0) keeps a frustum at the near plane: +0x34 vertical field of view, +0x38
+// aspect (width / height), +0x3C left, +0x40 bottom, +0x44 right, +0x48 top, +0x4C near, +0x50 far. Two setters fill
+// it, then 0x1512E0 makes the projection and the culling planes from it:
+//   0x1512B0  from the field of view: top = near * tan(fov / 2), right = top * aspect (SetPerspective 0x151360 and the
+//             constructor call it; their callers pass the device's width / height, 640 / 480)
+//   0x151390  from a rectangle (left, bottom, right, top), aspect = its width / height
+// The field of view is vertical, so a 4:3 camera widened at the sides by WideFactor sees more at the left and right
+// and the same up and down (Hor+), and its culling widens with it. Cameras that are not 4:3 (render to texture,
+// shadows) are left alone.
+
+namespace {
+
+bool IsFourByThree(float aspect) { return std::fabs(aspect - 4.0f / 3.0f) < 0.02f; }
+
+// how often the game sets a camera up, logged every few seconds while testing (XBE_CAMERA_LOG)
+void Count(const char* what) {
+    static const bool on = std::getenv("XBE_CAMERA_LOG") != nullptr;
+    if (!on) return;
+    static uint32_t n = 0;
+    auto ms = [] {
+        return uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch()).count());
+    };
+    static uint32_t last = ms();
+    n++;
+    uint32_t now = ms();
+    if (now - last >= 3000) {
+        LOGR("camera: %u set ups in %u ms (last %s), gameplay %d", n, now - last, what, int(app::g_gameplay.load()));
+        n = 0;
+        last = now;
+    }
+}
+
+// left and right of the camera at cam, spread by the renderer's factor about their middle (app::g_camera_wide)
+void Widen(uint8_t* base, uint32_t cam) {
+    float k = app::g_camera_wide;  // gameplay, or the menus reaching the screen's edges; 1 for anything else
+    if (k <= 1.001f) return;
+    float& left = *reinterpret_cast<float*>(base + cam + 0x3C);
+    float& right = *reinterpret_cast<float*>(base + cam + 0x44);
+    float mid = (left + right) * 0.5f;
+    left = mid + (left - mid) * k;
+    right = mid + (right - mid) * k;
+}
+
+}  // namespace
+
+X86_EXTERN_FUNC(__imp__sub_001512B0);
+X86_FUNC(sub_001512B0) {
+    uint32_t cam = ctx.ecx;
+    Count("fov");
+    __imp__sub_001512B0(ctx, base);
+    if (IsFourByThree(X86_MEMF32(cam + 0x38))) Widen(base, cam);
+}
+
+// as the game's: the rectangle's extents and aspect, then the projection (0x1512E0); widened in between
+X86_EXTERN_FUNC(sub_001512E0);
+X86_FUNC(sub_00151390) {
+    uint32_t cam = ctx.ecx;
+    Count("rect");
+    uint32_t rect = X86_MEM32(ctx.esp + 4);
+    for (uint32_t i = 0; i < 4; i++) X86_MEM32(cam + 0x3C + i * 4) = X86_MEM32(rect + i * 4);
+    float aspect = (X86_MEMF32(rect + 8) - X86_MEMF32(rect)) / (X86_MEMF32(rect + 12) - X86_MEMF32(rect + 4));
+    X86_MEM32(cam + 0x4C) = X86_MEM32(ctx.esp + 8);
+    X86_MEM32(cam + 0x50) = X86_MEM32(ctx.esp + 12);
+    X86_MEM32(cam + 0x64) = 1;
+    X86_MEMF32(cam + 0x38) = aspect;
+    if (IsFourByThree(aspect)) Widen(base, cam);
+    X86_PUSH32(0x1513D5u);
+    sub_001512E0(ctx, base);
+    ctx.esp += 16;  // ret 0xC
+}
+
+// --- movies -----------------------------------------------------------------------------------------------------------
+//
+// The game's one Bink player (0x719D0, its loop at 0x71C00 the only caller of BinkWait): the legal screens, the logos, the intros and the
+// character select's video. They are 4:3: while one plays, widescreen shows the frame whole with bars at the sides.
+//
+// Each is framed from its file name (the first argument, "HV_Logo.BIK" for Media/Videos/HV_Logo.bik):
+//   Vivendi, WW_Logo  4:3 as they are
+//   HV_Logo           the middle 16:9 across the screen, from its first frame
+//   AtrctVid          the clips before the menu: their picture inside the borders and fade, (10, 35) to (631, 447)
+//   anything else     cut to the picture inside its black borders, as measured while it plays
+namespace {
+
+uint64_t PackBox(uint64_t x0, uint64_t y0, uint64_t x1, uint64_t y1) { return x0 | y0 << 16 | x1 << 32 | y1 << 48; }
+
+void FrameMovie(const char* name) {
+    using F = app::MovieFraming;
+    F f = F::Measured;
+    uint64_t box = 0;
+    if (!_stricmp(name, "Vivendi") || !_stricmp(name, "WW_Logo")) {
+        f = F::Whole;
+    } else if (!_stricmp(name, "HV_Logo")) {
+        f = F::Fill;
+    } else if (!_stricmp(name, "AtrctVid")) {
+        f = F::Box;
+        box = PackBox(10, 35, 631, 447);  // inside its dark frame and the fade at its edge, a pixel to spare
+    }
+    app::g_movie_box = box;
+    app::g_movie_framing = int(f);
+}
+
+}  // namespace
+
+X86_EXTERN_FUNC(__imp__sub_000719D0);
+X86_FUNC(sub_000719D0) {
+    static int n = 0;
+    char name[64] = {};
+    uint32_t p = X86_MEM32(ctx.esp + 4);
+    for (size_t i = 0; p && i + 1 < sizeof(name); i++) {
+        name[i] = char(X86_MEM8(p + i));
+        if (!name[i]) break;
+    }
+    if (n++ < 40) LOGR("movie: start %s", name);
+    if (char* dot = std::strrchr(name, '.')) *dot = 0;  // "HV_Logo.BIK"
+    FrameMovie(name);
+    app::g_movie++;
+    __imp__sub_000719D0(ctx, base);
+    app::g_movie--;
+    if (n < 40) LOGR("movie: end");
+}
+
+// --- the renderer's swap (0x1AF6F0) ----------------------------------------------------------------------------------
+//
+// present(now): now = 0 marks the drawn frame "swap pending" (+0x2E35C), and the next frame's start (0x1AF7E0) swaps
+// it; now = 1 swaps at once. After picking a character the fade out swaps each frame at once, then marks it pending
+// again with nothing new drawn, so the next frame's start swapped again and every other frame shown was the old one
+// (the fade flickered and shook; xemu shows it smooth). A pending mark straight after a swap at once, with no frame
+// started between them, is dropped.
+namespace {
+bool g_swapped_at_once = false;  // the last present swapped at once and no frame has started since
+}  // namespace
+
+X86_EXTERN_FUNC(__imp__sub_001AF6F0);
+X86_FUNC(sub_001AF6F0) {
+    uint32_t self = ctx.ecx;
+    uint32_t now = X86_MEM32(ctx.esp + 4);
+    bool enabled = X86_MEM32(self + 0x1E80) != 0;
+    bool after_swap = g_swapped_at_once;
+    __imp__sub_001AF6F0(ctx, base);
+    if (!enabled) return;
+    if (now) {
+        g_swapped_at_once = true;
+    } else if (after_swap) {
+        static int n = 0;
+        if (n++ < 3) LOGR("swap: a frame marked pending right after it was swapped; the second swap is dropped");
+        X86_MEM32(self + 0x2E35C) = 0;
+    }
+}
+
+X86_EXTERN_FUNC(__imp__sub_001AF7E0);
+X86_FUNC(sub_001AF7E0) {
+    g_swapped_at_once = false;
+    __imp__sub_001AF7E0(ctx, base);
+}

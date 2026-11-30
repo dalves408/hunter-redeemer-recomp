@@ -1,0 +1,38 @@
+#include "app/app.h"
+
+// src/common/overlay.cpp: the Esc and F1 menus
+namespace overlay {
+bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* result);
+void Present();
+void Init();
+}  // namespace overlay
+
+// src/common/test_pad.cpp: XBE_PAD_SCRIPT, controller 1 from a script for testing
+#include "core/input.h"
+namespace testpad {
+void Pad(int port, input::Pad& p);
+}  // namespace testpad
+
+// what the runtime asks of the game; strings must be set, hooks may stay null
+const app::GameInfo app::kGame = {
+    .title = L"Hunter: The Reckoning - Redeemer",  // window and splash
+    .short_title = L"Hunter: Redeemer",             // message boxes
+    .name = L"HunterRedeemer",                      // window classes, crash dumps, handover event
+    .log = "hunter_redeemer",                       // log file prefix
+    .settings = "settings.toml",                    // settings file beside the exe
+    .splash = L"splash",                            // optional splash.png or splash.bmp beside the exe
+    .missing = L"Put the game in the assets folder: its disc image (.iso), or default.xbe with its Media folder beside it.",
+    .images = {{"default.xbe", "HunterRedeemer"}},  // each recompiled xbe and its exe, for title launches
+    .options = {},                                  // game settings kept in the settings file
+    .load = nullptr,                                // reads more from the settings file's toml::table
+    .save = nullptr,                                // writes more into it
+    .init = overlay::Init,                          // after the settings load, before the window and boot
+    .loaded = nullptr,                              // image in memory, before its entry point runs
+    .window = nullptr,                              // the game window is up
+    .message = overlay::Message,                    // window messages first; true takes one (Esc, F1)
+    .ui = nullptr,                                  // ImGui drawing each frame
+    .pad = testpad::Pad,                            // changes a polled pad: XBE_PAD_SCRIPT for testing
+    .rumble = nullptr,                              // changes a rumble before it is set
+    .present = overlay::Present,                    // each Swap on the title's thread: the menus pause here
+    .four_by_three = true,                          // Redeemer draws 4:3 only: shown 4:3 with bars, never stretched
+};

@@ -1,0 +1,550 @@
+// see hunter_ui.h
+#include "hunter_ui.h"
+
+#include <algorithm>
+#include <cstdio>
+
+#include "ui_resources.h"
+
+namespace hui {
+
+// --- the settings ---------------------------------------------------------------------------------------------------
+
+const char* const kPageName[kPages] = {"VIDEO", "CONTROLS"};
+const std::vector<int> kPageItems[kPages] = {{kScale, kMode, kWide, kVsync, kFps, kAa, kAniso, kTextures},
+                                             {kKeyboard, kRumble}};
+
+namespace {
+
+const char* const kLabels[kItems] = {"Render scale", "Display mode",    "Widescreen",      "VSync",
+                                     "Frame rate",   "Anti-aliasing",   "Anisotropic filter",
+                                     "Hi-res textures", "Keyboard and mouse", "Vibration"};
+const char* const kScaleText[5] = {"1x  (Xbox, 480 lines)", "2x  (960)", "3x  (1440)", "4x  (1920)", "5x  (2400)"};
+const char* const kModeText[2] = {"Windowed", "Fullscreen"};
+const char* const kWideText[2] = {"Off  (4:3)", "On  (fills the screen)"};
+const uint32_t kFpsCap[4] = {30, 60, 1, 0};
+const char* const kFpsText[4] = {"30", "60", "Screen refresh", "Uncapped"};
+const char* const kAaText[2] = {"Off", "SMAA Ultra"};
+const uint32_t kAnisoLevel[5] = {0, 2, 4, 8, 16};
+const char* const kAnisoText[5] = {"Off", "2x", "4x", "8x", "16x"};
+const char* const kOffOn[2] = {"Off", "On"};
+
+}  // namespace
+
+const KeyRow kKeys[] = {
+    {"Left stick", "W A S D"},
+    {"Right stick", "Arrow keys"},
+    {"A", "Space"},
+    {"B", "Q / Backspace"},
+    {"X", "E"},
+    {"Y", "R"},
+    {"Black", "C"},
+    {"White", "F"},
+    {"Left trigger", "Right mouse / L Shift"},
+    {"Right trigger", "Left mouse / L Ctrl"},
+    {"D-pad", "I J K L"},
+    {"Start / Back", "Enter / Tab"},
+    {"Stick clicks", "Z / X, middle mouse"},
+};
+const int kKeyCount = int(std::size(kKeys));
+
+const char* Label(int item) { return item >= 0 && item < kItems ? kLabels[item] : ""; }
+
+int Count(int item, bool textures_installed) {
+    switch (item) {
+        case kScale: case kAniso: return 5;
+        case kFps: return 4;
+        case kTextures: return textures_installed ? 2 : 0;
+        case kMode: case kWide: case kVsync: case kAa: case kKeyboard: case kRumble: return 2;
+    }
+    return 0;
+}
+
+int Index(int item, const UiSettings& s) {
+    switch (item) {
+        case kScale: return std::clamp(s.scale, 1, 5) - 1;
+        case kMode: return s.fullscreen;
+        case kWide: return s.widescreen;
+        case kVsync: return s.vsync;
+        case kFps: return s.fps_cap == 1 ? 2 : s.fps_cap == 0 ? 3 : s.fps_cap <= 30 ? 0 : 1;
+        case kAa: return s.smaa;
+        case kAniso: {
+            int best = 0;
+            for (int i = 0; i < 5; i++)
+                if (kAnisoLevel[i] <= s.aniso) best = i;
+            return best;
+        }
+        case kTextures: return s.textures;
+        case kKeyboard: return s.keyboard;
+        case kRumble: return s.rumble;
+    }
+    return 0;
+}
+
+std::string Text(int item, const UiSettings& s, bool textures_installed) {
+    int v = Index(item, s);
+    switch (item) {
+        case kScale: return kScaleText[v];
+        case kMode: return kModeText[v];
+        case kWide: return kWideText[v];
+        case kFps: return kFpsText[v];
+        case kAa: return kAaText[v];
+        case kAniso: return kAnisoText[v];
+        case kTextures: return textures_installed ? kOffOn[v] : "Not installed";
+        case kVsync: case kKeyboard: case kRumble: return kOffOn[v];
+    }
+    return "";
+}
+
+void Set(int item, UiSettings& s, int v) {
+    switch (item) {
+        case kScale: s.scale = v + 1; break;
+        case kMode: s.fullscreen = v; break;
+        case kWide: s.widescreen = v; break;
+        case kVsync: s.vsync = v; break;
+        case kFps: s.fps_cap = kFpsCap[v]; break;
+        case kAa: s.smaa = v; break;
+        case kAniso: s.aniso = kAnisoLevel[v]; break;
+        case kTextures: s.textures = v; break;
+        case kKeyboard: s.keyboard = v; break;
+        case kRumble: s.rumble = v; break;
+    }
+}
+
+void Step(int item, UiSettings& s, int dir, bool textures_installed) {
+    int n = Count(item, textures_installed);
+    if (n) Set(item, s, (Index(item, s) + dir + n) % n);
+}
+
+// --- drawing --------------------------------------------------------------------------------------------------------
+
+namespace {
+
+struct Rgb {
+    int r, g, b;
+};
+constexpr Rgb kTop{20, 32, 68}, kBottom{6, 10, 24};  // the panel, top to bottom
+constexpr COLORREF kSteel = RGB(150, 168, 196);
+constexpr COLORREF kSteelDim = RGB(112, 128, 156);
+constexpr COLORREF kText = RGB(214, 222, 236);
+constexpr COLORREF kTextHi = RGB(255, 255, 255);
+constexpr COLORREF kTextDis = RGB(84, 96, 122);
+constexpr COLORREF kRed = RGB(214, 32, 38);
+constexpr COLORREF kEmber = RGB(255, 178, 92);
+
+uint32_t Px(int r, int g, int b) { return 0xFF000000u | uint32_t(r) << 16 | uint32_t(g) << 8 | uint32_t(b); }
+uint32_t Px(COLORREF c) { return Px(GetRValue(c), GetGValue(c), GetBValue(c)); }
+int Lerp(int a, int b, float t) { return int(a + (b - a) * t); }
+uint32_t Mix(uint32_t p, int r, int g, int b, float t) {
+    int pr = (p >> 16) & 255, pg = (p >> 8) & 255, pb = p & 255;
+    return Px(Lerp(pr, r, t), Lerp(pg, g, t), Lerp(pb, b, t));
+}
+
+RECT Clip(const Surface& s, RECT r) {
+    r.left = std::max<LONG>(r.left, 0);
+    r.top = std::max<LONG>(r.top, 0);
+    r.right = std::min<LONG>(r.right, s.w);
+    r.bottom = std::min<LONG>(r.bottom, s.h);
+    return r;
+}
+
+void Fill(Surface& s, RECT r, COLORREF c) {
+    GdiFlush();
+    r = Clip(s, r);
+    uint32_t v = Px(c);
+    for (int y = r.top; y < r.bottom; y++)
+        for (int x = r.left; x < r.right; x++) s.px[size_t(y) * s.w + x] = v;
+}
+
+// a see-through fill: t of c over what is there
+void Tint(Surface& s, RECT r, COLORREF c, float t) {
+    GdiFlush();
+    r = Clip(s, r);
+    for (int y = r.top; y < r.bottom; y++)
+        for (int x = r.left; x < r.right; x++) {
+            uint32_t& p = s.px[size_t(y) * s.w + x];
+            p = Mix(p, GetRValue(c), GetGValue(c), GetBValue(c), t);
+        }
+}
+
+void VGradient(Surface& s, RECT r, Rgb a, Rgb b) {
+    GdiFlush();
+    RECT c = Clip(s, r);
+    int h = std::max<int>(r.bottom - r.top - 1, 1);
+    for (int y = c.top; y < c.bottom; y++) {
+        float t = float(y - r.top) / h;
+        uint32_t v = Px(Lerp(a.r, b.r, t), Lerp(a.g, b.g, t), Lerp(a.b, b.b, t));
+        for (int x = c.left; x < c.right; x++) s.px[size_t(y) * s.w + x] = v;
+    }
+}
+
+void HGradient(Surface& s, RECT r, Rgb a, Rgb b) {
+    GdiFlush();
+    RECT c = Clip(s, r);
+    int w = std::max<int>(r.right - r.left - 1, 1);
+    for (int y = c.top; y < c.bottom; y++)
+        for (int x = c.left; x < c.right; x++) {
+            float t = float(x - r.left) / w;
+            s.px[size_t(y) * s.w + x] = Px(Lerp(a.r, b.r, t), Lerp(a.g, b.g, t), Lerp(a.b, b.b, t));
+        }
+}
+
+void Frame(Surface& s, RECT r, COLORREF c, int width) {
+    Fill(s, {r.left, r.top, r.right, r.top + width}, c);
+    Fill(s, {r.left, r.bottom - width, r.right, r.bottom}, c);
+    Fill(s, {r.left, r.top, r.left + width, r.bottom}, c);
+    Fill(s, {r.right - width, r.top, r.right, r.bottom}, c);
+}
+
+HFONT Font(int height, int weight, const char* face) {
+    return CreateFontA(-std::max(height, 6), 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, 0, 0, ANTIALIASED_QUALITY, 0,
+                       face);
+}
+HFONT Title(int h) { return Font(h, FW_NORMAL, "Impact"); }
+HFONT Body(int h) { return Font(h, FW_NORMAL, "Bahnschrift SemiCondensed"); }
+HFONT BodyBold(int h) { return Font(h, FW_SEMIBOLD, "Bahnschrift SemiCondensed"); }
+
+void Text(Surface& s, RECT r, const std::string& t, HFONT f, COLORREF c, UINT fmt) {
+    HGDIOBJ old = SelectObject(s.dc, f);
+    SetBkMode(s.dc, TRANSPARENT);
+    SetTextColor(s.dc, c);
+    DrawTextA(s.dc, t.c_str(), -1, &r, fmt | DT_NOPREFIX);
+    SelectObject(s.dc, old);
+}
+
+// the HUNTER logo's fire: a black edge, then pale yellow at the top through orange to red, by coverage
+void FireText(Surface& s, RECT r, const std::string& t, HFONT f, UINT fmt) {
+    int w = r.right - r.left, h = r.bottom - r.top;
+    if (w <= 0 || h <= 0) return;
+    LOGFONTA lf{};
+    GetObjectA(f, sizeof(lf), &lf);
+    int edge = std::max(1, int(-lf.lfHeight) / 16);
+    HGDIOBJ old = SelectObject(s.dc, f);
+    SetBkMode(s.dc, TRANSPARENT);
+    SetTextColor(s.dc, RGB(6, 2, 2));
+    for (int dy = -edge; dy <= edge; dy++)
+        for (int dx = -edge; dx <= edge; dx++) {
+            if (!dx && !dy) continue;
+            RECT o{r.left + dx, r.top + dy, r.right + dx, r.bottom + dy};
+            DrawTextA(s.dc, t.c_str(), -1, &o, fmt | DT_NOPREFIX);
+        }
+    SelectObject(s.dc, old);
+    // the letters' coverage, white on black, in a DIB of their own
+    BITMAPINFO bi{};
+    bi.bmiHeader = {sizeof(bi.bmiHeader), w, -h, 1, 32, BI_RGB};
+    void* bits = nullptr;
+    HDC mdc = CreateCompatibleDC(s.dc);
+    HBITMAP bm = CreateDIBSection(s.dc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (!mdc || !bm || !bits) {
+        if (bm) DeleteObject(bm);
+        if (mdc) DeleteDC(mdc);
+        return;
+    }
+    HGDIOBJ oldb = SelectObject(mdc, bm);
+    old = SelectObject(mdc, f);
+    SetBkMode(mdc, TRANSPARENT);
+    SetTextColor(mdc, RGB(255, 255, 255));
+    RECT local{0, 0, w, h};
+    DrawTextA(mdc, t.c_str(), -1, &local, fmt | DT_NOPREFIX);
+    GdiFlush();
+    auto* m = static_cast<uint32_t*>(bits);
+    // the gradient spans the letters' own height
+    int top = h, bottom = 0;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+            if (m[size_t(y) * w + x] & 0xFF) {
+                top = std::min(top, y);
+                bottom = std::max(bottom, y);
+                break;
+            }
+    if (bottom <= top) bottom = top + 1;
+    for (int y = 0; y < h; y++) {
+        int sy = r.top + y;
+        if (sy < 0 || sy >= s.h) continue;
+        float t = std::clamp(float(y - top) / (bottom - top), 0.0f, 1.0f);
+        int cr, cg, cb;
+        if (t < 0.35f) {
+            float k = t / 0.35f;
+            cr = 255, cg = Lerp(238, 170, k), cb = Lerp(160, 60, k);
+        } else if (t < 0.7f) {
+            float k = (t - 0.35f) / 0.35f;
+            cr = Lerp(255, 236, k), cg = Lerp(170, 76, k), cb = Lerp(60, 24, k);
+        } else {
+            float k = (t - 0.7f) / 0.3f;
+            cr = Lerp(236, 160, k), cg = Lerp(76, 16, k), cb = Lerp(24, 12, k);
+        }
+        for (int x = 0; x < w; x++) {
+            int sx = r.left + x;
+            if (sx < 0 || sx >= s.w) continue;
+            int cov = m[size_t(y) * w + x] & 0xFF;
+            if (cov) {
+                uint32_t& p = s.px[size_t(sy) * s.w + sx];
+                p = Mix(p, cr, cg, cb, cov / 255.0f);
+            }
+        }
+    }
+    SelectObject(mdc, old);
+    SelectObject(mdc, oldb);
+    DeleteObject(bm);
+    DeleteDC(mdc);
+}
+
+HBITMAP Art(int id) {
+    static HBITMAP cache[2] = {};
+    int slot = id == IDB_UI_STRIP ? 0 : 1;
+    if (!cache[slot])
+        cache[slot] = static_cast<HBITMAP>(
+            LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(id), IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION));
+    return cache[slot];
+}
+
+// the side art, scaled to r, blended at its right edge into the panel's gradient
+void Strip(Surface& s, RECT r, RECT panel) {
+    HBITMAP bm = Art(IDB_UI_STRIP);
+    if (!bm) return;
+    BITMAP info{};
+    GetObject(bm, sizeof(info), &info);
+    HDC src = CreateCompatibleDC(s.dc);
+    HGDIOBJ old = SelectObject(src, bm);
+    SetStretchBltMode(s.dc, HALFTONE);
+    SetBrushOrgEx(s.dc, 0, 0, nullptr);
+    // keep the art's shape: fit its width, crop the bottom
+    int w = r.right - r.left, h = r.bottom - r.top;
+    int sh = std::min<int>(info.bmHeight, int(int64_t(h) * info.bmWidth / std::max(w, 1)));
+    StretchBlt(s.dc, r.left, r.top, w, h, src, 0, 0, info.bmWidth, sh, SRCCOPY);
+    SelectObject(src, old);
+    DeleteDC(src);
+    GdiFlush();
+    RECT c = Clip(s, r);
+    int ph = std::max<int>(panel.bottom - panel.top - 1, 1);
+    for (int y = c.top; y < c.bottom; y++) {
+        float ty = float(y - panel.top) / ph;
+        int br = Lerp(kTop.r, kBottom.r, ty), bg = Lerp(kTop.g, kBottom.g, ty), bb = Lerp(kTop.b, kBottom.b, ty);
+        for (int x = c.left; x < c.right; x++) {
+            float tx = std::clamp((float(x - r.left) / w - 0.6f) / 0.4f, 0.0f, 1.0f);
+            uint32_t& p = s.px[size_t(y) * s.w + x];
+            p = Mix(p | 0xFF000000u, br, bg, bb, tx * tx);
+        }
+    }
+}
+
+// the glyph with its glow (premultiplied), size x size at (x, y), alpha 0..255
+void Glyph(Surface& s, int x, int y, int size, int alpha = 255) {
+    HBITMAP bm = Art(IDB_UI_GLYPH);
+    if (!bm || size <= 0) return;
+    BITMAP info{};
+    GetObject(bm, sizeof(info), &info);
+    HDC src = CreateCompatibleDC(s.dc);
+    HGDIOBJ old = SelectObject(src, bm);
+    BLENDFUNCTION bf{AC_SRC_OVER, 0, BYTE(alpha), AC_SRC_ALPHA};
+    GdiAlphaBlend(s.dc, x, y, size, size, src, 0, 0, info.bmWidth, info.bmHeight, bf);
+    SelectObject(src, old);
+    DeleteDC(src);
+}
+
+// the panel's frame: steel outside, a red line inside
+void Chrome(Surface& s, RECT r, int u) {
+    int w = std::max(2, u / 22);
+    Frame(s, r, kSteelDim, w);
+    RECT in = r;
+    InflateRect(&in, -w * 3, -w * 3);
+    Frame(s, in, RGB(150, 22, 28), std::max(1, w / 2));
+}
+
+void DrawButton(Surface& s, Button& b, int u) {
+    RECT r = b.rect;
+    if (b.primary) HGradient(s, r, {214, 34, 40}, {120, 12, 18});
+    else VGradient(s, r, {34, 52, 98}, {18, 28, 58});
+    if (b.hover) Tint(s, r, RGB(255, 255, 255), 0.12f);
+    Frame(s, r, b.focused ? kTextHi : b.primary ? RGB(255, 140, 90) : kSteelDim, b.focused ? std::max(2, u / 16) : 1);
+    HFONT f = Title(u * 52 / 100);
+    Text(s, r, b.label, f, b.primary || b.focused ? kTextHi : kText, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DeleteObject(f);
+}
+
+// layout, in units of u (a row's pitch)
+struct Layout {
+    int strip_w, body_w, pad, header, buttons, footer;
+};
+Layout Measure(const Panel& p, int u) {
+    Layout l;
+    l.strip_w = p.strip ? u * 6 : 0;
+    l.body_w = u * 16;
+    l.pad = u / 2;
+    l.header = u * 27 / 10;
+    l.buttons = p.buttons.empty() ? 0 : u * 14 / 10;
+    l.footer = u * 11 / 10;
+    return l;
+}
+
+}  // namespace
+
+SIZE PanelSize(const Panel& p, int u) {
+    Layout l = Measure(p, u);
+    return {l.strip_w + l.body_w + l.pad * 2, l.header + p.slots * u + l.buttons + l.footer + l.pad};
+}
+
+void DrawPanel(Surface& s, Panel& p, int x, int y, int u) {
+    Layout l = Measure(p, u);
+    SIZE size = PanelSize(p, u);
+    p.rect = {x, y, x + size.cx, y + size.cy};
+    VGradient(s, p.rect, kTop, kBottom);
+    if (p.strip) Strip(s, {x, y, x + l.strip_w, y + size.cy}, p.rect);
+    int bx = x + l.strip_w + l.pad, br = bx + l.body_w;
+
+    // the glyph and the title in the logo's fire
+    int gy = y + u * 3 / 10, gs = u * 12 / 10;
+    Glyph(s, bx - u / 10, gy, gs);
+    HFONT ft = Title(u * 102 / 100);
+    FireText(s, {bx + gs + u / 6, gy - u / 10, br, gy + gs + u / 10}, p.title, ft, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DeleteObject(ft);
+
+    // the tabs, an underline in the accent under the shown one, a white outline while the selection is on them
+    int ty = y + u * 165 / 100, th = u * 78 / 100, tw = u * 36 / 10;
+    HFONT fb = Title(u * 56 / 100);
+    for (int t = 0; t < kPages; t++) {
+        RECT r{bx + t * (tw + u / 4), ty, bx + t * (tw + u / 4) + tw, ty + th};
+        p.tab_rect[t] = r;
+        bool shown = t == p.tab;
+        if (shown) {
+            VGradient(s, r, {44, 62, 112}, {22, 32, 66});
+            Fill(s, {r.left, r.bottom - std::max(3, u / 12), r.right, r.bottom}, kRed);
+            if (p.tab_focus) Frame(s, r, kTextHi, std::max(2, u / 16));
+            FireText(s, r, kPageName[t], fb, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        } else {
+            Tint(s, r, RGB(30, 44, 84), 0.6f);
+            Text(s, r, kPageName[t], fb, kSteelDim, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+    }
+    DeleteObject(fb);
+    Fill(s, {bx, ty + th, br, ty + th + 1}, RGB(58, 78, 122));
+
+    // the rows
+    int y0 = y + l.header;
+    HFONT fr = Body(u * 54 / 100);
+    HFONT fv = BodyBold(u * 54 / 100);
+    for (Row& row : p.rows) {
+        int ry = y0 + row.slot * u;
+        RECT r{bx, ry, br, ry + u * 84 / 100};
+        row.rect = r;
+        row.prev = row.next = {};
+        if (row.selected) {
+            HGradient(s, r, {198, 30, 36}, {70, 10, 18});
+            Fill(s, {r.left, r.top, r.left + std::max(4, u / 9), r.bottom}, kEmber);
+        } else {
+            Tint(s, r, RGB(36, 54, 100), 0.45f);
+            Fill(s, {r.left, r.bottom - 1, r.right, r.bottom}, RGB(46, 64, 108));
+        }
+        COLORREF lc = row.disabled ? kTextDis : row.selected ? kTextHi : kText;
+        RECT lr = r;
+        lr.left += u * 4 / 10;
+        Text(s, lr, row.label, fr, lc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        RECT vr = r;
+        vr.right -= u * 35 / 100;
+        if (row.arrows) {
+            // > at the right edge, the value, < before it
+            HFONT fa = Title(u * 50 / 100);
+            COLORREF ac = row.selected ? RGB(255, 214, 170) : kSteelDim;
+            int aw = u * 45 / 100;
+            row.next = {vr.right - aw, r.top, vr.right, r.bottom};
+            Text(s, row.next, ">", fa, ac, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            RECT tv = vr;
+            tv.right -= aw + u / 6;
+            HGDIOBJ old = SelectObject(s.dc, fv);
+            SIZE ext{};
+            GetTextExtentPoint32A(s.dc, row.value.c_str(), int(row.value.size()), &ext);
+            SelectObject(s.dc, old);
+            Text(s, tv, row.value, fv, row.disabled ? kTextDis : row.selected ? kTextHi : RGB(236, 240, 248),
+                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            row.prev = {tv.right - ext.cx - u / 6 - aw, r.top, tv.right - ext.cx - u / 6, r.bottom};
+            Text(s, row.prev, "<", fa, ac, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            DeleteObject(fa);
+        } else if (!row.value.empty()) {
+            Text(s, vr, row.value, fv, row.disabled ? kTextDis : row.selected ? RGB(255, 214, 170) : kSteel,
+                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+        }
+    }
+    DeleteObject(fv);
+
+    // the key list
+    if (p.keys_slot >= 0) {
+        int ky = y0 + p.keys_slot * u + u / 8;
+        HFONT fk = Title(u * 44 / 100);
+        Text(s, {bx + u * 4 / 10, ky, br, ky + u * 6 / 10}, "KEYBOARD AND MOUSE  -  CONTROLLER 1", fk,
+             p.keys_on ? kSteel : kTextDis, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        DeleteObject(fk);
+        HFONT fn = Body(u * 46 / 100);
+        HFONT fk2 = BodyBold(u * 46 / 100);
+        int half = (kKeyCount + 1) / 2, lh = u * 64 / 100, colw = l.body_w / 2;
+        for (int k = 0; k < kKeyCount; k++) {
+            int col = k / half, line = k % half;
+            int kx = bx + col * colw, yy = ky + u * 7 / 10 + line * lh;
+            if (line % 2 == 0) Tint(s, {kx, yy, kx + colw - u / 6, yy + lh}, RGB(36, 54, 100), 0.25f);
+            Text(s, {kx + u * 4 / 10, yy, kx + colw * 2 / 5, yy + lh}, kKeys[k].control, fn,
+                 p.keys_on ? kSteelDim : kTextDis, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            Text(s, {kx + colw * 2 / 5, yy, kx + colw - u / 4, yy + lh}, kKeys[k].keys, fk2,
+                 p.keys_on ? kTextHi : kTextDis, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+        DeleteObject(fn);
+        DeleteObject(fk2);
+    }
+    DeleteObject(fr);
+
+    // the buttons, right-aligned
+    if (!p.buttons.empty()) {
+        int bw = u * 31 / 10, bh = u * 9 / 10, gap = u / 4;
+        int by = y0 + p.slots * u + u * 25 / 100;
+        int bxx = br - int(p.buttons.size()) * (bw + gap) + gap;
+        for (Button& b : p.buttons) {
+            b.rect = {bxx, by, bxx + bw, by + bh};
+            DrawButton(s, b, u);
+            bxx += bw + gap;
+        }
+    }
+
+    // the hint
+    HFONT fh = Body(u * 40 / 100);
+    int hy = y0 + p.slots * u + l.buttons;
+    Text(s, {bx, hy, br, hy + l.footer}, p.hint, fh, p.hint_alert ? kEmber : RGB(132, 148, 178),
+         DT_LEFT | DT_VCENTER | DT_WORDBREAK);
+    DeleteObject(fh);
+    Chrome(s, p.rect, u);
+}
+
+SIZE DialogSize(int u) { return {u * 11, u * 5}; }
+
+void DrawDialog(Surface& s, Dialog& d, int x, int y, int u) {
+    SIZE size = DialogSize(u);
+    d.rect = {x, y, x + size.cx, y + size.cy};
+    VGradient(s, d.rect, kTop, kBottom);
+    // the glyph large and faint behind, the title in fire
+    Glyph(s, x + size.cx - u * 5, y, u * 5, 50);
+    int gs = u;
+    Glyph(s, x + u / 2, y + u * 4 / 10, gs);
+    HFONT ft = Title(u * 90 / 100);
+    FireText(s, {x + u / 2 + gs + u / 6, y + u * 3 / 10, x + size.cx - u / 2, y + u * 3 / 10 + u * 12 / 10}, d.title,
+             ft, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DeleteObject(ft);
+    HFONT fm = Body(u * 56 / 100);
+    Text(s, {x + u / 2, y + u * 17 / 10, x + size.cx - u / 2, y + u * 27 / 10}, d.message, fm, kText,
+         DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DeleteObject(fm);
+    int bw = u * 3, bh = u * 9 / 10, gap = u / 3;
+    int n = int(d.buttons.size());
+    int bx = x + size.cx - u / 2 - n * bw - (n - 1) * gap, by = y + size.cy - u / 2 - bh;
+    for (Button& b : d.buttons) {
+        b.rect = {bx, by, bx + bw, by + bh};
+        DrawButton(s, b, u);
+        bx += bw + gap;
+    }
+    Chrome(s, d.rect, u);
+}
+
+void Opaque(Surface& s, const RECT& r) {
+    GdiFlush();
+    RECT c = Clip(s, r);
+    for (int y = c.top; y < c.bottom; y++)
+        for (int x = c.left; x < c.right; x++) s.px[size_t(y) * s.w + x] |= 0xFF000000u;
+}
+
+}  // namespace hui
