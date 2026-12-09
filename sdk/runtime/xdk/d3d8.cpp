@@ -672,6 +672,10 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
         if (shows > kernel::sched::Now()) kernel::sched::SleepUntil(shows);
         shows = (kernel::sched::Now() / kVirtualFrame + 1) * kVirtualFrame;
     }
+    // the next frame's controllers once the lock is let go (online play may wait for them here)
+    struct EndFrameAfter {
+        ~EndFrameAfter() { det::EndFrame(); }
+    } end_frame;
     if (app::kGame.present) app::kGame.present();
     app::SplashFirstFrame();
     // handed over from the previous instance: the window opens on the second frame, the first picture with
@@ -698,7 +702,6 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
     Walk(Dev(kDevPush));  // reports asked for at the end of the frame
     if (g_backend) g_backend->Present(SurfaceOf(g_buffers[1]));
     if (!kernel::sched::On()) app::Pace();
-    det::EndFrame();
     // like the XDK, the surfaces stay put and their memory rotates: titles keep back buffer pointers and copy its data
     uint32_t last = g_buffers[g_buffer_count - 1], data = R32(last + 4), lk = R32(last + 8);
     for (uint32_t i = g_buffer_count - 1; i > 0; i--) {

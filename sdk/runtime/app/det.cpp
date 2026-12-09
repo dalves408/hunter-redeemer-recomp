@@ -1,6 +1,8 @@
 // Deterministic frames, see det.h
 #include "app/det.h"
 
+#include "app/netplay.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -31,6 +33,7 @@ State& S() {
     static State s = [] {
         State s;
         const char* v = std::getenv("HR_DET");
+        if ((!v || !*v) && netplay::Active()) v = "1";  // online play is deterministic
         if (!v || !*v) return s;
         std::string m = v;
         if (m.rfind("record:", 0) == 0) {
@@ -96,6 +99,8 @@ void Latch() {
                 p.connected = c;
             }
         }
+    } else if (netplay::Active()) {
+        netplay::Pads(g_frame.load() + 1, g_pads);
     } else {
         for (int p = 0; p < 4; p++) g_pads[p] = input::Poll(p);
         if (s.mode == Mode::Record && s.pads) {
@@ -145,9 +150,11 @@ const std::vector<Range>& Writable() {
 
 void Hash(uint32_t frame) {
     State& s = S();
-    if (!s.hash) return;
+    if (!s.hash && !netplay::Active()) return;
     uint64_t h = 0x9E3779B97F4A7C15ull;
     for (auto& r : Writable()) h = HashBytes(static_cast<const uint8_t*>(kernel::HostPtr(r.va)), r.size, h);
+    netplay::NoteHash(frame + 1, h);  // the frame it closes, as netplay counts them (from 1)
+    if (!s.hash) return;
     std::fprintf(s.hash, "F %u %016llX %llu\n", frame, (unsigned long long)h,
                  (unsigned long long)(kernel::sched::Now() / 1000));
     if (frame % 60 == 0) {

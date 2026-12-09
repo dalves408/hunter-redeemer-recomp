@@ -43,12 +43,14 @@ std::multimap<std::pair<uint64_t, uint64_t>, Sleeper> g_sleepers;           // (
 std::multimap<std::pair<uint64_t, uint64_t>, std::function<void()>> g_events;  // (when, seq)
 
 // virtual time is held to the host's clock: ahead, the scheduler sleeps; far behind, it carries on from there
+std::atomic<int64_t> g_hold{0};  // real time to leave out of the pacing (Hold)
 void Pace(uint64_t vt) {
     using namespace std::chrono;
     static bool anchored = false;
     static steady_clock::time_point anchor;
     static uint64_t vanchor = 0;
     auto now = steady_clock::now();
+    if (int64_t h = g_hold.exchange(0)) anchor += nanoseconds(h);
     if (!anchored) {
         anchored = true;
         anchor = now;
@@ -334,6 +336,8 @@ void Ready(Thread* t) {
     g_ready.push_back(t);
     Kick();
 }
+
+void Hold(uint64_t ns) { g_hold += int64_t(ns); }
 
 void Yield() {
     Thread* self = Me();

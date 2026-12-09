@@ -212,6 +212,7 @@ void Ready(Thread* t);              // a blocked thread may run again
 void Yield();                       // ready threads run first
 void SleepUntil(uint64_t deadline); // PrepareBlock and Block
 void At(uint64_t when, std::function<void()> fn);  // a device event at a virtual time, host code only
+void Hold(uint64_t ns);             // that much real time passed that virtual time should not make up
 }  // namespace sched
 
 // files
