@@ -12,14 +12,20 @@
 //   HR_NETPLAY_PEER=<address>:<port>,...  host: send to the guests there first, so no firewall rule is needed
 //   HR_NETPLAY_LOCALPORT=<port>           join: from this UDP port (the one the host's HR_NETPLAY_PEER names)
 // The host's players are the first ports, then each guest's in the order they joined.
+//   HR_NETPLAY_OWN_SAVES=1                every PC plays on its own saves (tests with identical folders)
+// The host's save folder is everyone's: a guest plays on a copy of it (<hdd>_online), its own saves untouched.
 #pragma once
 #include <cstdint>
+#include <string>
+#include <vector>
 
 #include "core/input.h"
 
 namespace netplay {
 
 bool Active();
+// main, before Connect: the save folder this game boots on (a guest: the online copy)
+std::string DataDir(const std::string& normal);
 // main, before the game boots: waits (the window's messages pumped) until every PC is in, so the host's settings
 // that change the game are everyone's from its first instruction
 void Connect();
@@ -31,5 +37,28 @@ void NoteHash(uint32_t f, uint64_t h);
 int LocalController(int port);
 // one line for the screen: ping, delay, waiting, out of sync
 const char* Status();
+
+// for the screens over the game (overlay.cpp)
+struct Info {
+    bool active = false, host = false, connected = false, gone = false, desync = false;
+    bool receiving = false;          // the saves are on their way (guest: coming in; host: going out)
+    int save_done = 0, save_total = 0;
+    int rtt = 0, delay = 0;
+    uint32_t waiting_ms = 0;         // the game has waited this long for waiting_for
+    uint32_t gives_up_ms = 0;        // and drops them in this long, if they stay quiet
+    std::string waiting_for;
+    struct Player {
+        std::string name;
+        bool here = false, gone = false;
+        int rtt = 0;
+    };
+    std::vector<Player> players;     // one per game port
+};
+Info GetInfo();
+// a chat line to the others in the online game; false: nobody to send it to or too many waiting
+bool Say(const std::string& text);
+const char* MyName();
+// tell the others this PC leaves (then restart offline)
+void Leave();
 
 }  // namespace netplay

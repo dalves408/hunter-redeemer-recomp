@@ -18,8 +18,11 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <netfw.h>
+#include <shellapi.h>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <atomic>
 #include <condition_variable>
@@ -33,11 +36,16 @@
 #include <thread>
 
 #include "app/app.h"
+#include "app/lobby.h"
+#include "app/netplay.h"
 #include "audio/audio.h"
 #include "core/input.h"
 #include "core/log.h"
 #include "gpu/backend.h"
 #include "hunter_ui.h"
+
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
 
 namespace overlay {
 
@@ -46,6 +54,7 @@ namespace {
 constexpr UINT kOpenSettings = WM_APP + 40;  // posted by the title's thread: Back + Start
 constexpr UINT kShowBuild = WM_APP + 41;     // posted by the title's thread: the shader builder holds the game
 constexpr UINT_PTR kTimer = 0x4F56;          // the window thread's tick while a menu is open or input is held
+constexpr UINT_PTR kNetTimer = 0x4E54;       // online play: the lobby, the screens over the game, the chat pop-ups
 
 // a row: a setting (hui::Item) or one of the menu's own actions
 constexpr int kClose = 100, kQuit = 101;
@@ -57,7 +66,15 @@ using hui::kVideo;
 struct Entry {
     int item, slot;
 };
+// the ONLINE tab is the menu's own (config.exe shows the first two)
+constexpr int kOnline = 2, kTabs = 3;
+enum : int {
+    kORole = 200, kOName, kOPlayers, kOAddr, kOPort, kOMine, kOFirewall, kOSearch, kOOpen, kOMessage, kOStart,
+    kOLeaveLobby, kOBack, kOLeaveGame, kOSeat = 220, kOLine = 230
+};
+std::vector<Entry> OnlineRows();
 std::vector<Entry> PageRows(int page) {
+    if (page == kOnline) return OnlineRows();
     std::vector<Entry> rows;
     int slot = 0;
     for (int item : hui::kPageItems[page]) rows.push_back({item, slot++});
@@ -166,7 +183,7 @@ struct Canvas {
     int cw = 0, ch = 0;
     POINT o{0, 0};
 
-    bool Begin() {
+    bool Begin(bool dim = true) {
         if (!g_win || !g_game || IsIconic(g_game)) return false;
         RECT cr;
         GetClientRect(g_game, &cr);
@@ -192,7 +209,7 @@ struct Canvas {
         }
         old = SelectObject(mdc, bm);
         px = static_cast<uint32_t*>(bits);
-        for (int i = 0; i < cw * ch; i++) px[i] = 0x96000000u;
+        std::fill(px, px + size_t(cw) * ch, dim ? 0x96000000u : 0u);
         SetBkMode(mdc, TRANSPARENT);
         return true;
     }
@@ -247,6 +264,565 @@ struct Canvas {
 
 hui::Surface Surf(Canvas& c) { return {c.mdc, c.px, c.cw, c.ch}; }
 
+void DrawSettings();
+void Open(bool settings);
+void SetPage(int page);
+bool MakeWindow();
+
+// --- the ONLINE tab (lobby.h, netplay.h) ----------------------------------------------------------------------------
+// Not in a lobby:  Play as (Host / Join), Your name, Players on this PC, Host's address (Join) or Port and Your
+//                  address (Host), Windows Firewall, SEARCH FOR HOST (Join), OPEN / JOIN LOBBY, Close, Quit
+// In the lobby:    who is in (4 rows), the newest chat lines, Message, START GAME (host), LEAVE LOBBY
+// In the game:     the players, the chat, Message, Close, LEAVE ONLINE GAME (restarts offline)
+// Text rows (name, address, port, message) take Enter, then typing (or Up/Down through the letters, Right for one
+// more, Left to take one back on a pad), Enter again to keep it, Esc to drop it.
+
+int g_edit = 0;               // the row being typed in, 0 none
+std::string g_edit_text;
+std::string g_online_note;    // a line for the hint: the search's result, why a lobby did not open
+bool g_searching = false;
+bool g_leave_armed = false;
+unsigned g_drawn_rev = 0;
+DWORD g_drawn_t = 0;
+bool g_net_timer = false;
+std::string g_net_drawn;      // what the net screen shows now ("" hidden)
+unsigned g_toast_seen = 0;
+DWORD g_toast_until = 0;
+lobby::Line g_toast;
+bool g_gone_opened = false;
+
+// Windows Firewall: an unanswered "allow access?" prompt leaves rules that block the game, even the answers to
+// its own packets
+enum Fw { kFwChecking, kFwNone, kFwAllowed, kFwBlocked, kFwOff, kFwFixing };
+std::atomic<int> g_fw{kFwChecking};
+std::wstring ExePath() {
+    wchar_t p[MAX_PATH];
+    GetModuleFileNameW(nullptr, p, MAX_PATH);
+    return p;
+}
+void FwCheck() {
+    std::thread([] {
+        HRESULT co = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        int st = kFwNone;
+        std::wstring exe = ExePath();
+        INetFwPolicy2* pol = nullptr;
+        if (SUCCEEDED(CoCreateInstance(__uuidof(NetFwPolicy2), nullptr, CLSCTX_INPROC_SERVER, __uuidof(INetFwPolicy2),
+                                       reinterpret_cast<void**>(&pol)))) {
+            long profiles = 0;
+            bool on = false;
+            pol->get_CurrentProfileTypes(&profiles);
+            for (long b : {NET_FW_PROFILE2_DOMAIN, NET_FW_PROFILE2_PRIVATE, NET_FW_PROFILE2_PUBLIC})
+                if (profiles & b) {
+                    VARIANT_BOOL e = VARIANT_FALSE;
+                    pol->get_FirewallEnabled(NET_FW_PROFILE_TYPE2(b), &e);
+                    if (e) on = true;
+                }
+            INetFwRules* rules = nullptr;
+            if (!on) {
+                st = kFwOff;
+            } else if (SUCCEEDED(pol->get_Rules(&rules))) {
+                IUnknown* unk = nullptr;
+                IEnumVARIANT* en = nullptr;
+                if (SUCCEEDED(rules->get__NewEnum(&unk)) && unk &&
+                    SUCCEEDED(unk->QueryInterface(__uuidof(IEnumVARIANT), reinterpret_cast<void**>(&en)))) {
+                    VARIANT v;
+                    VariantInit(&v);
+                    ULONG got = 0;
+                    while (en->Next(1, &v, &got) == S_OK) {
+                        INetFwRule* r = nullptr;
+                        if (v.vt == VT_DISPATCH && v.pdispVal &&
+                            SUCCEEDED(v.pdispVal->QueryInterface(__uuidof(INetFwRule), reinterpret_cast<void**>(&r)))) {
+                            BSTR app_name = nullptr;
+                            r->get_ApplicationName(&app_name);
+                            if (app_name && !_wcsicmp(app_name, exe.c_str())) {
+                                VARIANT_BOOL enabled = VARIANT_FALSE;
+                                NET_FW_RULE_DIRECTION dir = NET_FW_RULE_DIR_OUT;
+                                NET_FW_ACTION act = NET_FW_ACTION_ALLOW;
+                                r->get_Enabled(&enabled);
+                                r->get_Direction(&dir);
+                                r->get_Action(&act);
+                                if (enabled && dir == NET_FW_RULE_DIR_IN) {
+                                    if (act == NET_FW_ACTION_BLOCK) st = kFwBlocked;
+                                    else if (st == kFwNone) st = kFwAllowed;
+                                }
+                            }
+                            if (app_name) SysFreeString(app_name);
+                            r->Release();
+                        }
+                        VariantClear(&v);
+                    }
+                    en->Release();
+                }
+                if (unk) unk->Release();
+                rules->Release();
+            }
+            pol->Release();
+        }
+        if (SUCCEEDED(co)) CoUninitialize();
+        g_fw = st;
+        LOGR("online: Windows Firewall %s", st == kFwBlocked ? "blocks the game" : st == kFwAllowed ? "allows the game"
+                                            : st == kFwOff ? "is off" : "has no rule for the game yet");
+    }).detach();
+}
+// one elevated prompt: the game's rules go, an allow rule comes
+void FwFix() {
+    g_fw = kFwFixing;
+    std::thread([] {
+        std::wstring exe = ExePath();
+        std::wstring args = L"/c \"netsh advfirewall firewall delete rule name=all program=\"" + exe +
+                            L"\" & netsh advfirewall firewall add rule name=\"Hunter Redeemer (online play)\" dir=in "
+                            L"action=allow program=\"" + exe + L"\" enable=yes profile=any\"";
+        SHELLEXECUTEINFOW sei{sizeof(sei)};
+        sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+        sei.lpVerb = L"runas";
+        sei.lpFile = L"cmd.exe";
+        sei.lpParameters = args.c_str();
+        sei.nShow = SW_HIDE;
+        if (ShellExecuteExW(&sei) && sei.hProcess) {
+            WaitForSingleObject(sei.hProcess, 30000);
+            CloseHandle(sei.hProcess);
+            LOGR("online: Windows Firewall rule for the game made");
+        } else {
+            LOGR("online: Windows Firewall: the prompt was declined (%lu)", GetLastError());
+        }
+        FwCheck();
+    }).detach();
+}
+const char* FwText() {
+    switch (g_fw.load()) {
+    case kFwChecking: return "Checking ...";
+    case kFwAllowed: return "Allows the game";
+    case kFwBlocked: return "BLOCKS the game: Enter to allow";
+    case kFwOff: return "Off";
+    case kFwFixing: return "Asking Windows ...";
+    default: return "Asks the first time: Enter to allow now";
+    }
+}
+
+void StartNetTimer() {
+    if (!g_net_timer && g_game) {
+        SetTimer(g_game, kNetTimer, 100, nullptr);
+        g_net_timer = true;
+    }
+}
+
+std::string DefaultName() {
+    const char* u = std::getenv("USERNAME");
+    return u && *u ? u : "Player";
+}
+
+std::vector<Entry> OnlineRows() {
+    std::vector<Entry> r;
+    lobby::State st = lobby::GetState();
+    if (netplay::Active() || st != lobby::kOff) {
+        for (int i = 0; i < 4; i++) r.push_back({kOSeat + i, i});
+        for (int i = 0; i < 3; i++) r.push_back({kOLine + i, 4 + i});
+        if (netplay::Active()) {
+            r.push_back({kOMessage, 7});
+            r.push_back({kClose, 8});
+            r.push_back({kOLeaveGame, 9});
+        } else if (st == lobby::kClosed) {
+            r.push_back({kOBack, 9});
+        } else {
+            r.push_back({kOMessage, 7});
+            if (lobby::IsHost()) r.push_back({kOStart, 8});
+            r.push_back({kOLeaveLobby, 9});
+        }
+        return r;
+    }
+    bool join = app::Get().online_role == 1;
+    r.push_back({kORole, 0});
+    r.push_back({kOName, 1});
+    r.push_back({kOPlayers, 2});
+    if (join) {
+        r.push_back({kOAddr, 3});
+        r.push_back({kOPort, 4});
+    } else {
+        r.push_back({kOPort, 3});
+        r.push_back({kOMine, 4});
+    }
+    r.push_back({kOFirewall, 5});
+    if (join) {
+        r.push_back({kOSearch, 6});
+        r.push_back({kOOpen, 7});
+    } else {
+        r.push_back({kOOpen, 6});
+    }
+    r.push_back({kClose, 8});
+    r.push_back({kQuit, 9});
+    return r;
+}
+
+// rows only shown: the cursor skips them
+bool Shown(int item) {
+    return item == kOMine || (item >= kOSeat && item < kOSeat + 4) || (item >= kOLine && item < kOLine + 3);
+}
+
+void OnlineRow(int item, hui::Row& r) {
+    const app::Settings& s = app::Get();
+    auto text = [&](int it, const std::string& v, const char* empty) {
+        r.value = g_edit == it ? g_edit_text + "_" : v.empty() ? empty : v;
+    };
+    switch (item) {
+    case kORole:
+        r.label = "Play as";
+        r.value = s.online_role ? "Join a friend" : "Host";
+        r.arrows = true;
+        return;
+    case kOName: r.label = "Your name"; text(kOName, s.online_name, DefaultName().c_str()); return;
+    case kOPlayers:
+        r.label = "Players on this PC";
+        r.value = s.online_players == 1 ? "1" : std::to_string(s.online_players) + "  (controllers 1 to " +
+                                                    std::to_string(s.online_players) + ")";
+        r.arrows = true;
+        return;
+    case kOAddr: r.label = "Host's address"; text(kOAddr, s.online_address, "Enter to type, or search"); return;
+    case kOPort:
+        r.label = "Port (all players the same)";
+        text(kOPort, std::to_string(s.online_port), "");
+        r.arrows = g_edit != kOPort;
+        return;
+    case kOMine: {
+        std::string a = lobby::LocalAddrs();
+        r.label = "Your address (for your friends)";
+        r.value = a.empty() ? "No network" : a;
+        return;
+    }
+    case kOFirewall: r.label = "Windows Firewall"; r.value = FwText(); return;
+    case kOSearch: r.label = g_searching ? "Searching ..." : "Search for host"; r.value = "Enter"; return;
+    case kOOpen:
+        r.label = s.online_role ? "JOIN LOBBY" : "OPEN LOBBY";
+        r.value = "Enter";
+        return;
+    case kOMessage: r.label = "Message"; text(kOMessage, "", "Enter to type"); return;
+    case kOStart:
+        r.label = "START GAME";
+        r.value = lobby::Starting() ? "Starting ..." : "With everyone in the lobby";
+        return;
+    case kOLeaveLobby: r.label = lobby::IsHost() ? "Close lobby" : "Leave lobby"; r.value = "Enter"; return;
+    case kOBack: r.label = "Back"; r.value = "Enter"; return;
+    case kOLeaveGame:
+        r.label = "Leave online game";
+        r.value = g_leave_armed ? "Press again to leave" : "Restarts the game offline";
+        return;
+    }
+    if (item >= kOSeat && item < kOSeat + 4) {
+        std::vector<lobby::Seat> seats = lobby::Seats();
+        int i = item - kOSeat;
+        if (i >= int(seats.size())) {
+            r.label = netplay::Active() ? "" : "Open";
+            r.disabled = true;
+            return;
+        }
+        if (netplay::Active()) {
+            netplay::Info ni = netplay::GetInfo();
+            bool gone = i < int(ni.players.size()) && ni.players[i].gone;
+            r.label = "P" + std::to_string(i + 1) + "   " + seats[i].name;
+            r.value = seats[i].you ? "this PC" : gone ? "left" : std::to_string(seats[i].rtt) + " ms";
+            r.disabled = gone;
+            return;
+        }
+        int first = 1;
+        for (int k = 0; k < i; k++) first += seats[k].players;
+        std::string ports = seats[i].players > 1 ? "P" + std::to_string(first) + "-" + std::to_string(first + seats[i].players - 1)
+                                                 : "P" + std::to_string(first);
+        r.label = ports + "   " + seats[i].name + (i == 0 ? "  (host)" : "");
+        r.value = seats[i].you ? "you" : std::to_string(seats[i].rtt) + " ms";
+        if (seats[i].players > 1) r.value = std::to_string(seats[i].players) + " players  -  " + r.value;
+        return;
+    }
+    if (item >= kOLine && item < kOLine + 3) {
+        unsigned total = lobby::Total();
+        int back = 2 - (item - kOLine);
+        lobby::Line l;
+        if (unsigned(back) < total && lobby::LineAt(total - 1 - back, l)) {
+            r.label = l.who == 2 ? l.text : (l.who == 1 ? "You" : l.name) + ":  " + l.text;
+            r.disabled = l.who == 2;
+        }
+    }
+}
+
+void StartEdit(int item, const std::string& v) {
+    g_edit = item;
+    g_edit_text = v;
+}
+
+// what a text row takes, and the letters a pad steps through
+const char* Charset(int item) {
+    switch (item) {
+    case kOName: return "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 -_.";
+    case kOAddr: return "0123456789.abcdefghijklmnopqrstuvwxyz-:";
+    case kOPort: return "0123456789";
+    default: return " abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,!?'-:)(";
+    }
+}
+size_t MaxLen(int item) { return item == kOName ? 24 : item == kOAddr ? 63 : item == kOPort ? 5 : 60; }
+
+void CommitEdit() {
+    app::Settings& s = app::Get();
+    std::string t = g_edit_text;
+    while (!t.empty() && t.back() == ' ') t.pop_back();
+    int item = g_edit;
+    g_edit = 0;
+    switch (item) {
+    case kOName: s.online_name = t; app::Save(); break;
+    case kOAddr: s.online_address = t; app::Save(); break;
+    case kOPort:
+        if (int v = std::atoi(t.c_str()); v >= 1024 && v <= 65534) s.online_port = uint32_t(v);
+        app::Save();
+        break;
+    case kOMessage:
+        if (!t.empty() && !lobby::Say(t)) g_online_note = "Nobody to send it to yet";
+        break;
+    }
+}
+
+void EditChar(wchar_t c) {
+    if (c < 32 || c > 126) return;
+    char ch = char(c);
+    if (g_edit == kOAddr) ch = char(std::tolower(static_cast<unsigned char>(ch)));
+    if (!std::strchr(Charset(g_edit), ch) || g_edit_text.size() >= MaxLen(g_edit)) return;
+    g_edit_text += ch;
+}
+
+// a key while typing; true when taken
+bool EditKey(WPARAM w) {
+    const char* cs = Charset(g_edit);
+    size_t n = std::strlen(cs);
+    switch (w) {
+    case VK_RETURN: CommitEdit(); return true;
+    case VK_ESCAPE: g_edit = 0; return true;
+    case VK_BACK:
+    case VK_LEFT:
+        if (!g_edit_text.empty()) g_edit_text.pop_back();
+        return true;
+    case VK_RIGHT:
+        if (g_edit_text.size() < MaxLen(g_edit)) g_edit_text += g_edit_text.empty() ? cs[0] : g_edit_text.back();
+        return true;
+    case VK_UP:
+    case VK_DOWN: {
+        if (g_edit_text.empty()) g_edit_text += cs[0];
+        const char* at = std::strchr(cs, g_edit_text.back());
+        size_t i = at ? size_t(at - cs) : 0;
+        g_edit_text.back() = cs[(i + (w == VK_UP ? n - 1 : 1)) % n];
+        return true;
+    }
+    default: return true;  // the letters come as WM_CHAR
+    }
+}
+
+void OnlineAct(int item, int dir) {
+    app::Settings& s = app::Get();
+    switch (item) {
+    case kORole:
+        s.online_role ^= 1;
+        app::Save();
+        g_online_note.clear();
+        break;
+    case kOPlayers:
+        s.online_players = (s.online_players - 1 + (dir < 0 ? 2 : 1)) % 3 + 1;
+        app::Save();
+        break;
+    case kOPort:
+        if (dir) {
+            s.online_port = uint32_t(std::clamp(int(s.online_port) + dir, 1024, 65534));
+            app::Save();
+        } else {
+            StartEdit(kOPort, std::to_string(s.online_port));
+        }
+        break;
+    case kOName:
+        if (!dir) StartEdit(kOName, s.online_name);
+        break;
+    case kOAddr:
+        if (!dir) StartEdit(kOAddr, s.online_address);
+        break;
+    case kOMessage:
+        if (!dir) StartEdit(kOMessage, "");
+        break;
+    case kOFirewall:
+        if (!dir && g_fw != kFwAllowed && g_fw != kFwOff && g_fw != kFwFixing && g_fw != kFwChecking) FwFix();
+        break;
+    case kOSearch:
+        if (!dir && !g_searching) {
+            lobby::FindStart(int(s.online_port));
+            g_searching = true;
+            g_online_note = "Searching your networks for a host ...";
+        }
+        break;
+    case kOOpen:
+        if (!dir) {
+            if (lobby::Open(s.online_role == 0, s.online_address, int(s.online_port), s.online_name, int(s.online_players))) {
+                g_online_note.clear();
+                g_sel = 7;  // Message
+            } else {
+                g_online_note = lobby::Status();
+            }
+        }
+        break;
+    case kOStart:
+        if (!dir && !lobby::Go()) g_online_note = "Nobody is in the lobby yet";
+        break;
+    case kOLeaveLobby:
+    case kOBack:
+        if (!dir) {
+            lobby::Close(true);
+            g_sel = 0;
+        }
+        break;
+    case kOLeaveGame:
+        if (!dir) {
+            if (g_leave_armed) lobby::RestartOffline();
+            g_leave_armed = true;
+        }
+        break;
+    }
+    StartNetTimer();
+}
+
+std::string OnlineHint() {
+    if (g_edit) return "Type, then Enter to keep it (Esc drops it). On a pad: Up/Down change the letter, Right adds one, "
+                       "Left takes one back, A keeps it.";
+    if (netplay::Active() || lobby::GetState() != lobby::kOff) {
+        std::string st = lobby::Status();
+        return g_online_note.empty() ? st : g_online_note + "  -  " + st;
+    }
+    if (!g_online_note.empty()) return g_online_note;
+    if (g_fw == kFwBlocked) return "Windows Firewall blocks the game: choose it and press Enter (Windows asks once).";
+    return app::Get().online_role ? "Join plays on the host's saves (yours are kept). Search finds a host on your "
+                                    "network or Tailscale; or type its address."
+                                  : "Up to 4 players on up to 4 PCs. Give your friends your address; they need the same "
+                                    "port and version of the game.";
+}
+
+// the dialog over the game while it waits (connecting, the saves, a player)
+void DrawNetDialog(const std::string& title, const std::string& msg, int done, int total) {
+    Canvas c;
+    if (!c.Begin()) return;
+    int unit = std::max(c.ch * 7 / 100, 20);
+    SIZE sz = hui::DialogSize(unit);
+    if (sz.cx > c.cw * 9 / 10) unit = unit * (c.cw * 9 / 10) / sz.cx;
+    sz = hui::DialogSize(unit);
+    hui::Dialog d;
+    d.title = title;
+    d.message = msg;
+    hui::Surface s = Surf(c);
+    int x = (c.cw - sz.cx) / 2, y = (c.ch - sz.cy) / 2;
+    hui::DrawDialog(s, d, x, y, unit);
+    if (total > 0) {
+        RECT bar{x + unit / 2, y + sz.cy - unit / 2 - unit / 3, x + sz.cx - unit / 2, y + sz.cy - unit / 2};
+        c.Box(bar, RGB(30, 44, 84));
+        RECT f = bar;
+        f.right = bar.left + LONG(int64_t(bar.right - bar.left) * done / total);
+        c.Box(f, RGB(214, 32, 38));
+    }
+    hui::Opaque(s, d.rect);
+    c.End(true);
+}
+
+// a line at the top of the screen: a chat message, the game out of sync
+void DrawToast(const std::string& who, const std::string& text, bool alert) {
+    Canvas c;
+    if (!c.Begin(false)) return;
+    int h = std::max(c.ch * 6 / 100, 24), w = std::min(c.cw * 7 / 10, h * 16);
+    RECT r{(c.cw - w) / 2, h / 3, (c.cw + w) / 2, h / 3 + h};
+    c.Box(r, alert ? RGB(120, 14, 20) : RGB(16, 26, 54));
+    RECT edge{r.left, r.top, r.left + std::max(4, h / 10), r.bottom};
+    c.Box(edge, alert ? RGB(255, 178, 92) : RGB(214, 32, 38));
+    HFONT fb = CreateFontA(h * 50 / 100, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
+                           "Bahnschrift SemiCondensed");
+    HGDIOBJ old = SelectObject(c.mdc, fb);
+    SetBkMode(c.mdc, TRANSPARENT);
+    RECT tr{r.left + h / 2, r.top, r.right - h / 3, r.bottom};
+    std::string line = who.empty() ? text : who + ":   " + text;
+    SetTextColor(c.mdc, alert ? RGB(255, 236, 220) : RGB(236, 240, 248));
+    DrawTextA(c.mdc, line.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SelectObject(c.mdc, old);
+    DeleteObject(fb);
+    c.Opaque(r.left, r.top, r.right, r.bottom);
+    c.End(true);
+}
+
+void NetTick() {
+    lobby::Poll();  // after START GAME: restarts into the online game
+    if (g_searching) {
+        std::string addr, msg;
+        if (lobby::FindResult(addr, msg) == 2) {
+            g_searching = false;
+            g_online_note = msg;
+            if (!addr.empty()) {
+                app::Get().online_address = addr;
+                app::Save();
+            }
+            if (g_active && g_settings) DrawSettings();
+        }
+    }
+    lobby::Line l;
+    if (unsigned n = lobby::Heard(l); n != g_toast_seen) {
+        g_toast_seen = n;
+        g_toast = l;
+        g_toast_until = GetTickCount() + 6000;
+    }
+    if (g_active) {
+        if (g_settings && g_page == kOnline && (lobby::Rev() != g_drawn_rev || GetTickCount() - g_drawn_t > 500))
+            DrawSettings();
+        return;
+    }
+    if (g_building || !MakeWindow()) return;
+    netplay::Info i = netplay::GetInfo();
+    if (i.active && i.gone && !g_gone_opened) {
+        // everyone else left: the ONLINE tab says so; Close keeps playing alone, Leave restarts offline
+        g_gone_opened = true;
+        Open(true);
+        SetPage(kOnline);
+        return;
+    }
+    std::string title, msg, key;
+    int done = 0, total = 0;
+    char b[200];
+    if (i.active && !i.connected) {
+        title = "ONLINE GAME";
+        msg = i.host ? "Waiting for your friends to connect ..." : "Connecting to the host ...";
+    } else if (i.active && i.receiving) {
+        title = "ONLINE GAME";
+        if (i.host) {
+            msg = "Sending your saves to your friends ...";
+        } else {
+            std::snprintf(b, sizeof(b), "Getting the host's saves: %d of %d", i.save_done, i.save_total);
+            msg = b;
+            done = i.save_done;
+            total = i.save_total;
+        }
+    } else if (i.active && i.waiting_ms > 1500) {
+        title = "WAITING";
+        std::snprintf(b, sizeof(b), "Waiting for %s ...  (%u s)", i.waiting_for.c_str(), i.waiting_ms / 1000);
+        msg = b;
+        if (i.gives_up_ms && i.gives_up_ms < 25000) {
+            std::snprintf(b, sizeof(b), "   dropped in %u s", (i.gives_up_ms + 999) / 1000);
+            msg += b;
+        }
+    }
+    RECT cr{};
+    GetClientRect(g_game, &cr);
+    std::snprintf(b, sizeof(b), "|%ldx%ld|%d", cr.right, cr.bottom, done);
+    if (!title.empty()) {
+        key = title + msg + b;
+        if (key != g_net_drawn) DrawNetDialog(title, msg, done, total);
+    } else if (i.active && i.desync) {
+        key = std::string("desync") + b;
+        if (key != g_net_drawn) DrawToast("", "OUT OF SYNC: the games parted ways. Leave the online game and start again.", true);
+    } else if (GetTickCount() < g_toast_until) {
+        key = g_toast.name + g_toast.text + b;
+        if (key != g_net_drawn) DrawToast(g_toast.name, g_toast.text, false);
+    }
+    if (key != g_net_drawn) {
+        if (key.empty()) ShowWindow(g_win, SW_HIDE);
+        else if (!IsWindowVisible(g_win)) ShowWindow(g_win, SW_SHOWNOACTIVATE);
+        g_net_drawn = key;
+    }
+}
+
+
 void DrawSettings() {
     Canvas c;
     if (!c.Begin()) return;
@@ -254,9 +830,13 @@ void DrawSettings() {
     hui::UiSettings u = Ui();
     bool tex = TexturesInstalled();
     p.tab = g_page;
+    p.tabs = {"VIDEO", "CONTROLS", "ONLINE"};
     p.tab_focus = g_sel < 0;
     p.slots = kSlots;
     auto rows = PageRows(g_page);
+    if (g_sel >= int(rows.size())) g_sel = int(rows.size()) - 1;
+    g_drawn_rev = lobby::Rev();
+    g_drawn_t = GetTickCount();
     for (int i = 0; i < int(rows.size()); i++) {
         hui::Row r;
         int item = rows[i].item;
@@ -268,6 +848,8 @@ void DrawSettings() {
         } else if (item == kQuit) {
             r.label = "Quit game";
             r.value = g_armed ? "Press again to quit" : "Exit to Windows";
+        } else if (item >= kORole) {
+            OnlineRow(item, r);
         } else {
             r.label = hui::Label(item);
             r.value = hui::Text(item, u, tex);
@@ -276,7 +858,10 @@ void DrawSettings() {
         }
         p.rows.push_back(r);
     }
-    if (g_page == kControls) {
+    if (g_page == kOnline) {
+        p.hint = OnlineHint();
+        p.hint_alert = g_edit || !g_online_note.empty() || g_fw == kFwBlocked;
+    } else if (g_page == kControls) {
         p.keys_slot = 2;
         p.keys_on = u.keyboard;
         p.hint = "Gamepads work as they are plugged in; Back + Start opens this menu. Tab or the triggers switch tabs. "
@@ -322,6 +907,7 @@ void DrawQuit() {
 
 void Quit() {
     LOGR("overlay: quit from the menu");
+    netplay::Leave();
     logx::Flush();
     TerminateProcess(GetCurrentProcess(), 0);
 }
@@ -382,9 +968,13 @@ void Open(bool settings) {
     g_q_sel = 0;
     g_pad_valid = false;
     g_unblock_wait = false;
+    g_edit = 0;
+    g_leave_armed = false;
+    g_net_drawn.clear();
     input::SetBlocked(true);
-    audio::SetMuted(true);
+    if (!netplay::Active()) audio::SetMuted(true);  // online the game goes on (the others play)
     g_active = true;
+    FwCheck();
     SetTimer(g_game, kTimer, 16, nullptr);
     DrawQuit();
     ShowWindow(g_win, SW_SHOWNOACTIVATE);
@@ -404,13 +994,19 @@ void Close() {
     }
     g_settings = false;
     g_armed = false;
+    g_edit = 0;
+    g_net_drawn.clear();
     if (g_win) ShowWindow(g_win, SW_HIDE);
 }
 
 void SetPage(int page) {
-    g_page = (page + kPages) % kPages;
+    g_page = (page + kTabs) % kTabs;
     if (g_sel >= Rows()) g_sel = Rows() - 1;
+    while (g_sel >= 0 && g_sel < Rows() - 1 && Shown(ItemAt(g_sel))) g_sel++;
     g_armed = false;
+    g_edit = 0;
+    g_leave_armed = false;
+    if (g_page == kOnline) StartNetTimer();
     DrawSettings();
 }
 
@@ -421,7 +1017,11 @@ void Change(int row, int dir) {
         return;
     }
     int i = ItemAt(row);
-    if (Count(i)) {
+    if (i >= kORole) {
+        g_armed = false;
+        OnlineAct(i, dir);
+        if (!g_active) return;
+    } else if (Count(i)) {
         Step(i, dir ? dir : 1);
         g_armed = false;
     } else if (dir == 0) {
@@ -438,13 +1038,19 @@ void Change(int row, int dir) {
 }
 
 void SettingsKey(WPARAM w, bool repeat) {
+    if (g_edit && w != VK_F1) {
+        EditKey(w);
+        DrawSettings();
+        return;
+    }
     if (w == VK_ESCAPE || w == VK_F1) {
         if (!repeat) Close();
     } else if (w == VK_UP || w == VK_DOWN) {
         // the rows, and the tabs above the first (-1)
         int n = Rows() + 1;
         do g_sel = (g_sel + 1 + (w == VK_UP ? n - 1 : 1)) % n - 1;
-        while (g_sel >= 0 && Disabled(ItemAt(g_sel)));
+        while (g_sel >= 0 && (Disabled(ItemAt(g_sel)) || Shown(ItemAt(g_sel))));
+        g_leave_armed = false;
         g_armed = false;
         DrawSettings();
     } else if (w == VK_TAB || w == VK_NEXT) {
@@ -583,6 +1189,18 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
         *result = 0;
         return true;
     }
+    if (msg == WM_TIMER && wp == kNetTimer) {
+        NetTick();
+        *result = 0;
+        return true;
+    }
+    if (!g_net_timer && netplay::Active()) StartNetTimer();
+    if (msg == WM_CHAR && g_active && g_edit) {
+        EditChar(wchar_t(wp));
+        DrawSettings();
+        *result = 0;
+        return true;
+    }
     if (msg == kShowBuild) {
         if (!g_building && MakeWindow() && gpu::ShaderBuildStatus(nullptr, nullptr)) {
             g_building = true;
@@ -655,7 +1273,7 @@ void Present() {
         if ((b & 0x20) && (b & 0x10) && !(prev & 0x10)) PostMessageW(static_cast<HWND>(app::Window()), kOpenSettings, 0, 0);
         prev = b;
     }
-    if (g_active) {
+    if (g_active && !netplay::Active()) {
         std::unique_lock lock(g_lock);
         g_resume.wait(lock, [] { return !g_active.load(); });
     }

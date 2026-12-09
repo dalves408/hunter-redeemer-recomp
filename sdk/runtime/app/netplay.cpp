@@ -11,17 +11,22 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "app/app.h"
+#include "app/chatq.h"
+#include "app/lobby.h"
 #include "core/log.h"
 #include "kernel/kernel.h"
 
@@ -40,7 +45,10 @@ constexpr int kMaxPeers = 3;   // the host and up to 3 guests
 constexpr uint32_t kGiveUpMs = 30000;
 constexpr uint32_t kConnectMs = 120000;
 
-enum Type : uint8_t { kHello = 1, kHelloAck, kJoin, kWelcome, kInput, kBye, kLeft };
+enum Type : uint8_t { kHello = 1, kHelloAck, kJoin, kWelcome, kInput, kBye, kLeft, kSaveReq, kSaveData, kSaveDone, kChat, kChatAck };
+constexpr int kChunk = 1024;     // bytes of a save file per packet
+constexpr int kWindow = 64;      // save chunks asked for at once
+constexpr uint32_t kManifest = 0xFFFFFFFFu;
 enum class Mode { Off, Host, Join };
 
 struct Peer {
@@ -59,6 +67,15 @@ struct Peer {
     uint64_t rhash[256] = {};
     uint32_t rhf[256] = {};
     char name[33] = {};
+    bool saves_done = false;  // host: it has our saves
+    chatq::Chan ch;           // the chat to it
+};
+
+// the host's save folder, file by file (the hdd folder: E:, the Z: cache, ...)
+struct SaveFile {
+    std::string path;  // relative, with /
+    uint64_t size = 0, hash = 0;
+    bool dir = false;
 };
 
 struct State {
@@ -90,6 +107,20 @@ struct State {
     std::atomic<int> wait_port{-1};
     sockaddr_in poke[kMaxPeers]{};  // host: HR_NETPLAY_PEER, sent to until the guests come (opens the firewall)
     int npoke = 0;
+    char pname[kPorts][33] = {};    // each game port's player
+    uint32_t wait_since = 0;        // the game thread has waited for a player since (ms), 0 not waiting
+    // the saves: the host's are everyone's (each PC's own saves would part the games at once)
+    std::filesystem::path data_dir, online_dir;
+    std::vector<SaveFile> files;    // host
+    std::vector<uint8_t> manifest;  // host: the list as sent
+    FILE* srv_f = nullptr;          // host, network thread: the file being sent
+    uint32_t srv_file = kManifest;
+    uint32_t dl_file = kManifest - 1;  // guest: the file coming in
+    bool dl_sized = false;
+    std::vector<uint8_t> dl, dl_got;
+    uint32_t dl_left = 0;
+    std::atomic<bool> receiving{false}, saves_in{false}, got_input{false};
+    std::atomic<int> save_done{0}, save_total{0};
 };
 
 State* g = nullptr;
@@ -315,7 +346,7 @@ void Prefill() {
 }
 
 void Welcome(int pi) {
-    uint8_t h[24];
+    uint8_t h[20];
     Header(h, kWelcome);
     h[12] = uint8_t(g->D);
     h[13] = uint8_t(Used());
@@ -323,7 +354,10 @@ void Welcome(int pi) {
     h[15] = uint8_t(app::g_online_wide.load());
     float f = app::g_online_factor.load();
     std::memcpy(h + 16, &f, 4);
-    SendTo(pi, h, 20);
+    uint8_t w[20 + kPorts * 32] = {};
+    std::memcpy(w, h, 20);
+    for (int p = 0; p < kPorts; p++) std::memcpy(w + 20 + p * 32, g->pname[p], std::strlen(g->pname[p]));
+    SendTo(pi, w, sizeof(w));
 }
 
 // the host, once every guest has come (or the wait is over): the ports, the input delay, the session
@@ -353,6 +387,17 @@ void HostStart() {
     if (g->D > 30) g->D = 30;
     g->rtt = worst;
     g->session = uint32_t(GetTickCount64()) * 2654435761u | 1u;
+    // the players' names, one per port: "sam", "sam 2", ...
+    auto name_ports = [](unsigned mask, const char* who) {
+        for (int p = 0, k = 0; p < kPorts; p++)
+            if (mask & (1u << p)) {
+                k++;
+                if (k == 1) std::snprintf(g->pname[p], 33, "%.32s", who);
+                else std::snprintf(g->pname[p], 33, "%.28s %d", who, k);
+            }
+    };
+    name_ports(g->local, g->name);
+    for (int i = 0; i < g->npr; i++) name_ports(g->pr[i].mask, g->pr[i].name);
     Prefill();
     LOGR("netplay: %d guest%s in: slowest round trip %d ms, input delay %d frames, ports %X (ours %X), session %08X", n,
          n == 1 ? "" : "s", worst, g->D, Used(), g->local, g->session);
@@ -367,6 +412,7 @@ void Drop(int pi, const char* why) {
     if (r.gone) return;
     r.gone = true;
     LOGR("netplay: %s %s (%s)", g->mode == Mode::Host ? "a guest" : "the host", why, r.name);
+    lobby::AddLine(2, "", std::string(r.name) + (g->mode == Mode::Host ? " " : " (the host) ") + why, true);
     uint8_t h[16];
     if (g->mode == Mode::Host) {
         Header(h, kBye);
@@ -382,11 +428,299 @@ void Drop(int pi, const char* why) {
     g->wake.notify_all();
 }
 
+// --- the saves -------------------------------------------------------------------------------------------------------
+// The host's save folder is everyone's: a guest plays on a copy of it (<hdd>_online, made fresh each time; its own
+// saves are never touched) and the game boots once every guest has it. A guest takes the files it has already (the
+// same size and hash) from its own folder and asks the host for the rest, kChunk bytes a packet, kWindow at once.
+
+uint64_t HashFile(const std::filesystem::path& p) {
+    uint64_t h = 0xCBF29CE484222325ull;
+    if (FILE* f = _wfopen(p.c_str(), L"rb")) {
+        static thread_local std::vector<uint8_t> buf(1 << 16);
+        size_t n;
+        while ((n = std::fread(buf.data(), 1, buf.size(), f)) > 0)
+            for (size_t i = 0; i < n; i++) h = (h ^ buf[i]) * 0x100000001B3ull;
+        std::fclose(f);
+    }
+    return h;
+}
+
+// host: the list of its save folder, sorted, as sent: [count 4] then each [len 2][path][size 8][hash 8] (size ~0: a folder)
+void MakeManifest() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    for (auto it = fs::recursive_directory_iterator(g->data_dir, ec); !ec && it != fs::recursive_directory_iterator();
+         it.increment(ec)) {
+        SaveFile f;
+        f.path = fs::relative(it->path(), g->data_dir, ec).generic_string();
+        if (ec || f.path.empty() || f.path.size() > 400) continue;
+        f.dir = it->is_directory(ec);
+        if (!f.dir) {
+            f.size = it->file_size(ec);
+            f.hash = HashFile(it->path());
+        }
+        g->files.push_back(f);
+    }
+    std::sort(g->files.begin(), g->files.end(), [](const SaveFile& a, const SaveFile& b) { return a.path < b.path; });
+    auto& m = g->manifest;
+    m.resize(4);
+    Put32(m.data(), uint32_t(g->files.size()));
+    uint64_t bytes = 0;
+    for (const SaveFile& f : g->files) {
+        size_t at = m.size();
+        m.resize(at + 2 + f.path.size() + 16);
+        uint16_t len = uint16_t(f.path.size());
+        std::memcpy(&m[at], &len, 2);
+        std::memcpy(&m[at + 2], f.path.data(), len);
+        Put64(&m[at + 2 + len], f.dir ? ~0ull : f.size);
+        Put64(&m[at + 10 + len], f.hash);
+        bytes += f.size;
+    }
+    LOGR("netplay: our saves for the guests: %zu files and folders, %llu KB", g->files.size(),
+         (unsigned long long)(bytes / 1024));
+}
+
+// host, network thread: chunk c of file (kManifest: the list)
+void ServeSave(int pi, uint32_t file, uint32_t c) {
+    uint8_t b[28 + kChunk];
+    uint64_t total = 0, off = uint64_t(c) * kChunk;
+    int len = 0;
+    if (file == kManifest) {
+        total = g->manifest.size();
+        if (off < total) {
+            len = int(std::min<uint64_t>(kChunk, total - off));
+            std::memcpy(b + 28, g->manifest.data() + off, size_t(len));
+        }
+    } else if (file < g->files.size() && !g->files[file].dir) {
+        total = g->files[file].size;
+        if (off < total) {
+            if (g->srv_file != file) {
+                if (g->srv_f) std::fclose(g->srv_f);
+                g->srv_f = _wfopen((g->data_dir / std::filesystem::u8path(g->files[file].path)).c_str(), L"rb");
+                g->srv_file = file;
+            }
+            if (!g->srv_f || _fseeki64(g->srv_f, int64_t(off), SEEK_SET) != 0) return;
+            len = int(std::fread(b + 28, 1, size_t(std::min<uint64_t>(kChunk, total - off)), g->srv_f));
+        }
+    } else {
+        return;
+    }
+    if (off >= total && total) return;
+    Header(b, kSaveData);
+    Put32(b + 12, file);
+    Put32(b + 16, c);
+    Put64(b + 20, total);
+    SendTo(pi, b, 28 + len);
+}
+
+// guest, network thread: a chunk came
+void GotSave(uint32_t file, uint32_t c, uint64_t total, const uint8_t* d, int len) {
+    std::lock_guard<std::mutex> l(g->m);
+    if (file != g->dl_file) return;
+    if (!g->dl_sized) {
+        if (total > (1ull << 31)) return;
+        size_t chunks = size_t((total + kChunk - 1) / kChunk);
+        g->dl.assign(size_t(total), 0);
+        g->dl_got.assign(chunks, 0);
+        g->dl_left = uint32_t(chunks);
+        g->dl_sized = true;
+    }
+    if (c >= g->dl_got.size() || g->dl_got[c]) return;
+    uint64_t off = uint64_t(c) * kChunk;
+    if (len != int(std::min<uint64_t>(kChunk, g->dl.size() - off))) return;
+    std::memcpy(g->dl.data() + off, d, size_t(len));
+    g->dl_got[c] = 1;
+    g->dl_left--;
+    if (!g->dl_left) g->wake.notify_all();
+}
+
+void Pump() {
+    MSG msg;
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+}
+
+// guest, main thread: one file from the host; false if the host is gone
+bool Download(uint32_t file, uint64_t size, std::vector<uint8_t>& out) {
+    {
+        std::lock_guard<std::mutex> l(g->m);
+        g->dl_file = file;
+        g->dl_sized = false;
+        if (size != ~0ull) {
+            size_t chunks = size_t((size + kChunk - 1) / kChunk);
+            g->dl.assign(size_t(size), 0);
+            g->dl_got.assign(chunks, 0);
+            g->dl_left = uint32_t(chunks);
+            g->dl_sized = true;
+        }
+    }
+    std::vector<uint32_t> sent;
+    size_t lo = 0;
+    for (;;) {
+        uint32_t now = Ms();
+        {
+            std::unique_lock<std::mutex> l(g->m);
+            if (g->dl_sized && !g->dl_left) {
+                out.swap(g->dl);
+                g->dl_file = kManifest - 1;
+                return true;
+            }
+            size_t chunks = g->dl_sized ? g->dl_got.size() : 1;
+            sent.resize(chunks, 0);
+            while (lo < chunks && g->dl_sized && g->dl_got[lo]) lo++;
+            int flying = 0;
+            for (size_t c = lo; c < chunks && flying < kWindow; c++) {
+                if (g->dl_sized && g->dl_got[c]) continue;
+                if (sent[c] && now - sent[c] < 300) {
+                    flying++;
+                    continue;
+                }
+                uint8_t h[20];
+                Header(h, kSaveReq);
+                Put32(h + 12, file);
+                Put32(h + 16, uint32_t(c));
+                SendAll(h, 20);
+                sent[c] = now;
+                flying++;
+            }
+            g->wake.wait_for(l, std::chrono::milliseconds(3));
+        }
+        Pump();
+        if (g->pr[0].gone || Ms() - g->pr[0].heard > kGiveUpMs) return false;
+    }
+}
+
+bool SafePath(const std::string& p) {
+    if (p.empty() || p[0] == '/' || p.find(':') != std::string::npos || p.find('\\') != std::string::npos) return false;
+    size_t at = 0;
+    while (at <= p.size()) {
+        size_t e = p.find('/', at);
+        std::string part = p.substr(at, e == std::string::npos ? std::string::npos : e - at);
+        if (part.empty() || part == "." || part == "..") return false;
+        if (e == std::string::npos) break;
+        at = e + 1;
+    }
+    return true;
+}
+
+// guest, main thread, once in: the host's saves into the online folder
+void ReceiveSaves() {
+    namespace fs = std::filesystem;
+    g->receiving = true;
+    uint32_t t0 = Ms();
+    std::vector<uint8_t> m;
+    if (!Download(kManifest, ~0ull, m) || m.size() < 4) {
+        LOGR("netplay: the host's saves did not come: playing on our own (the games may part ways)");
+        g->receiving = false;
+        return;
+    }
+    uint32_t count = Get32(m.data());
+    std::vector<SaveFile> list;
+    size_t at = 4;
+    for (uint32_t i = 0; i < count && at + 2 <= m.size(); i++) {
+        uint16_t len;
+        std::memcpy(&len, &m[at], 2);
+        if (at + 2 + len + 16 > m.size()) break;
+        SaveFile f;
+        f.path.assign(reinterpret_cast<const char*>(&m[at + 2]), len);
+        uint64_t size = Get64(&m[at + 2 + len]);
+        f.dir = size == ~0ull;
+        f.size = f.dir ? 0 : size;
+        f.hash = Get64(&m[at + 10 + len]);
+        at += 2 + len + 16;
+        list.push_back(f);
+    }
+    std::error_code ec;
+    fs::remove_all(g->online_dir, ec);
+    fs::create_directories(g->online_dir, ec);
+    g->save_total = int(list.size());
+    uint64_t fetched = 0, kept = 0;
+    int nfetched = 0;
+    for (uint32_t i = 0; i < list.size(); i++) {
+        const SaveFile& f = list[i];
+        g->save_done = int(i);
+        Pump();
+        if (!SafePath(f.path)) continue;
+        fs::path to = g->online_dir / fs::u8path(f.path);
+        if (f.dir) {
+            fs::create_directories(to, ec);
+            continue;
+        }
+        fs::create_directories(to.parent_path(), ec);
+        fs::path mine = g->data_dir / fs::u8path(f.path);
+        if (fs::is_regular_file(mine, ec) && fs::file_size(mine, ec) == f.size && HashFile(mine) == f.hash &&
+            fs::copy_file(mine, to, fs::copy_options::overwrite_existing, ec)) {
+            kept += f.size;
+            continue;
+        }
+        std::vector<uint8_t> data;
+        if (f.size && !Download(i, f.size, data)) {
+            LOGR("netplay: the host left while sending its saves");
+            g->receiving = false;
+            return;
+        }
+        if (FILE* o = _wfopen(to.c_str(), L"wb")) {
+            if (!data.empty()) std::fwrite(data.data(), 1, data.size(), o);
+            std::fclose(o);
+        }
+        fetched += f.size;
+        nfetched++;
+    }
+    g->save_done = g->save_total.load();
+    LOGR("netplay: the host's saves are in (%u ms): %d files, %llu KB from the host, %llu KB we had", Ms() - t0,
+         nfetched, (unsigned long long)(fetched / 1024), (unsigned long long)(kept / 1024));
+    g->saves_in = true;
+    g->receiving = false;
+}
+
+// --- the chat in the online game ------------------------------------------------------------------------------------
+// The lobby's lines, on the game's socket: each line goes one at a time per PC, resent every 250 ms until
+// acknowledged. Guests send to the host, which passes each line on to the other guests. The lockstep never sees it.
+
+void ChatTick() {
+    std::lock_guard<std::mutex> l(g->m);
+    for (int i = 0; i < g->npr; i++) {
+        Peer& r = g->pr[i];
+        if (r.gone || !r.ch.n || Ms() - r.ch.last < 250) continue;
+        uint8_t b[12 + 40 + chatq::kMax];
+        Header(b, kChat);
+        int len = r.ch.Pack(b + 12);
+        SendTo(i, b, 12 + len);
+        r.ch.last = Ms();
+    }
+}
+
+void GotChat(int pi, const uint8_t* d, int n) {
+    char name[33], text[chatq::kMax + 1];
+    uint32_t seq;
+    std::memcpy(&seq, d, 4);
+    bool fresh;
+    {
+        std::lock_guard<std::mutex> l(g->m);
+        Peer& r = g->pr[pi];
+        fresh = r.ch.Take(d, n, name, text);
+        if (fresh && g->mode == Mode::Host) {
+            std::snprintf(name, sizeof(name), "%s", r.name);  // a guest speaks for itself only
+            for (int i = 0; i < g->npr; i++)
+                if (i != pi && !g->pr[i].gone) g->pr[i].ch.Push(name, text);
+        }
+        if (seq <= r.ch.in_seq) {
+            uint8_t a[16];
+            Header(a, kChatAck);
+            Put32(a + 12, seq);
+            SendTo(pi, a, 16);
+        }
+    }
+    if (fresh) lobby::AddLine(0, name, text);
+}
+
 void Thread() {
     uint8_t b[2048];
     uint32_t rtts[8];
     int nrtt = 0;
-    uint32_t last_hello = 0, last_input = 0;
+    uint32_t last_hello = 0, last_input = 0, last_done = 0;
     for (;;) {
         if (g->mode == Mode::Host && g->npoke && !g->connected && Ms() - last_hello >= 100) {
             uint8_t h[12];
@@ -422,6 +756,13 @@ void Thread() {
             SendInput();
         }
         if (g->connected && !g->gone) {
+            ChatTick();
+            if (g->mode == Mode::Join && g->saves_in && g->pr[0].latest <= uint32_t(g->D) && Ms() - last_done >= 200) {
+                last_done = Ms();
+                uint8_t h[12];
+                Header(h, kSaveDone);
+                SendAll(h, 12);
+            }
             for (int i = 0; i < g->npr; i++) {
                 Peer& r = g->pr[i];
                 if (!r.gone && r.heard && Ms() - r.heard > kGiveUpMs) Drop(i, "went quiet");
@@ -514,6 +855,13 @@ void Thread() {
                     LOGR("netplay: the host's picture: %s, factor %.3f", b[15] ? "widescreen" : "4:3",
                          app::g_online_factor.load());
                 }
+                if (n >= 20 + kPorts * 32)
+                    for (int p = 0; p < kPorts; p++) {
+                        std::memcpy(g->pname[p], b + 20 + p * 32, 32);
+                        g->pname[p][32] = 0;
+                        chatq::Clean(g->pname[p]);
+                    }
+                std::snprintf(g->pr[0].name, sizeof(g->pr[0].name), "%s", g->pname[0][0] ? g->pname[0] : "the host");
                 g->session = Get32(b + 8);
                 g->D = b[12];
                 g->local = b[14];
@@ -532,6 +880,35 @@ void Thread() {
                     g->pr[pi].addr = from;
                 }
                 GotInput(pi, b, n);
+                g->got_input = true;
+                break;
+            case kSaveReq:
+                if (g->mode != Mode::Host || n < 20 || Get32(b + 8) != g->session || pi < 0) break;
+                ServeSave(pi, Get32(b + 12), Get32(b + 16));
+                break;
+            case kSaveData:
+                if (g->mode != Mode::Join || n < 28 || Get32(b + 8) != g->session) break;
+                GotSave(Get32(b + 12), Get32(b + 16), Get64(b + 20), b + 28, n - 28);
+                break;
+            case kSaveDone:
+                if (g->mode != Mode::Host || Get32(b + 8) != g->session || pi < 0) break;
+                if (!g->pr[pi].saves_done) {
+                    LOGR("netplay: %s has the saves", g->pr[pi].name);
+                    std::lock_guard<std::mutex> l(g->m);
+                    g->pr[pi].saves_done = true;
+                    g->wake.notify_all();
+                }
+                break;
+            case kChat:
+                if (!g->connected || Get32(b + 8) != g->session || pi < 0 || n < 12 + 37) break;
+                GotChat(pi, b + 12, n - 12);
+                break;
+            case kChatAck:
+                if (!g->connected || Get32(b + 8) != g->session || pi < 0 || n < 16) break;
+                {
+                    std::lock_guard<std::mutex> l(g->m);
+                    g->pr[pi].ch.Acked(Get32(b + 12));
+                }
                 break;
             case kLeft:
                 if (g->mode != Mode::Join || n < 13 || Get32(b + 8) != g->session) break;
@@ -649,16 +1026,25 @@ bool Active() {
     return on;
 }
 
+std::string DataDir(const std::string& normal) {
+    if (!Active()) return normal;
+    g->data_dir = std::filesystem::path(normal);
+    if (g->mode == Mode::Host) {
+        if (!std::getenv("HR_NETPLAY_OWN_SAVES")) MakeManifest();
+        return normal;
+    }
+    g->online_dir = std::filesystem::path(normal + "_online");
+    return std::getenv("HR_NETPLAY_OWN_SAVES") ? normal : normal + "_online";
+}
+
 void Connect() {
     if (!Active() || g->connected) return;
     LOGR("netplay: connecting before the game starts");
+    // restarted from the lobby: this window shows now (the overlay says what it waits for) and the old one goes
+    if (app::HandingOver()) std::thread(app::FinishHandover).detach();
     uint32_t t0 = Ms();
     while (!g->connected && Ms() - t0 < kConnectMs) {
-        MSG msg;
-        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        Pump();
         std::unique_lock<std::mutex> l(g->m);
         g->wake.wait_for(l, std::chrono::milliseconds(15));
         if (g->mode == Mode::Host && !g->connected && Ms() - t0 > 60000) {
@@ -672,6 +1058,26 @@ void Connect() {
         }
     }
     // not connected yet: the first frame waits on (and gives up there)
+    if (!g->connected || std::getenv("HR_NETPLAY_OWN_SAVES")) return;
+    if (g->mode == Mode::Join) {
+        ReceiveSaves();
+        return;
+    }
+    // the host boots once every guest has its saves (the files are read as they are now)
+    if (g->manifest.empty()) return;
+    g->receiving = true;
+    for (;;) {
+        Pump();
+        std::unique_lock<std::mutex> l(g->m);
+        bool all = true;
+        for (int i = 0; i < g->npr; i++)
+            if (g->pr[i].joined && !g->pr[i].gone && !g->pr[i].saves_done) all = false;
+        if (all) break;
+        g->wake.wait_for(l, std::chrono::milliseconds(15));
+    }
+    g->receiving = false;
+    if (g->srv_f) std::fclose(g->srv_f);
+    g->srv_f = nullptr;
 }
 
 int LocalController(int port) {
@@ -752,6 +1158,7 @@ void Pads(uint32_t f, input::Pad out[4]) {
                 break;
             }
             g->wait_port = Ctz(miss);
+            if (!g->wait_since) g->wait_since = t0;
             g->wake.wait_for(l, std::chrono::milliseconds(4));
         }
         if (Ms() - last_send >= 16) {
@@ -764,6 +1171,7 @@ void Pads(uint32_t f, input::Pad out[4]) {
         }
     }
     g->wait_port = -1;
+    g->wait_since = 0;
     uint32_t waited = Ms() - t0;
     if (said) LOGR("netplay: going again at frame %u after %u ms", f, waited);
     // the time spent waiting is not time the game should make up
@@ -794,6 +1202,70 @@ void NoteHash(uint32_t f, uint64_t h) {
     g->last_hash = h;
     for (int k = 0; k < g->npr; k++)
         if (!g->pr[k].gone) CheckHash(k, f);
+}
+
+Info GetInfo() {
+    Info i;
+    if (!Active()) return i;
+    i.active = true;
+    i.host = g->mode == Mode::Host;
+    i.connected = g->connected;
+    i.gone = g->gone;
+    i.desync = g->desync;
+    i.receiving = g->receiving;
+    i.save_done = g->save_done;
+    i.save_total = g->save_total;
+    i.rtt = g->rtt;
+    i.delay = g->D;
+    std::lock_guard<std::mutex> l(g->m);
+    if (g->wait_port >= 0 && g->wait_since) {
+        i.waiting_ms = Ms() - g->wait_since;
+        i.waiting_for = g->pname[g->wait_port][0] ? g->pname[g->wait_port] : "a player";
+        for (int k = 0; k < g->npr; k++)
+            if (g->pr[k].mask & (1u << g->wait_port)) {
+                uint32_t q = Ms() - g->pr[k].heard;
+                i.gives_up_ms = q < kGiveUpMs ? kGiveUpMs - q : 0;
+            }
+    }
+    for (int p = 0; p < kPorts; p++)
+        if (Used() & (1u << p)) {
+            Info::Player pl;
+            pl.name = g->pname[p];
+            pl.here = (g->local & (1u << p)) != 0;
+            pl.gone = g->gone && !pl.here;
+            for (int k = 0; k < g->npr; k++)
+                if (g->pr[k].mask & (1u << p)) {
+                    pl.gone = g->pr[k].gone;
+                    pl.rtt = g->mode == Mode::Host ? g->pr[k].rtt : g->rtt;
+                }
+            i.players.push_back(pl);
+        }
+    return i;
+}
+
+bool Say(const std::string& text) {
+    if (!Active() || !g->connected || g->gone) return false;
+    std::lock_guard<std::mutex> l(g->m);
+    bool any = false;
+    for (int k = 0; k < g->npr; k++)
+        if (!g->pr[k].gone) {
+            if (g->pr[k].ch.n >= chatq::kQueue) return false;
+            any = true;
+        }
+    if (!any) return false;
+    for (int k = 0; k < g->npr; k++)
+        if (!g->pr[k].gone) g->pr[k].ch.Push(g->name, text.c_str());
+    return true;
+}
+
+const char* MyName() { return Active() ? g->name : ""; }
+
+void Leave() {
+    if (!Active() || g->sock == INVALID_SOCKET) return;
+    uint8_t h[12];
+    Header(h, kBye);
+    for (int i = 0; i < 3; i++) SendAll(h, 12);
+    LOGR("netplay: leaving the online game");
 }
 
 const char* Status() {

@@ -32,6 +32,12 @@ struct Settings {
     bool widescreen = true;          // a 4:3 game drawn wider to fill the screen (its hooks widen the cameras)
     bool keyboard = true;            // keyboard and mouse play as controller 1, beside a pad there
     std::string join_ip;                   // co-op: a host past the LAN the system link search also asks
+    // online play (F1's ONLINE tab, lobby.h)
+    uint32_t online_role = 0;              // 0 host, 1 join
+    std::string online_name;               // empty: the PC's user name
+    uint32_t online_players = 1;           // players on this PC, 1 to 3
+    std::string online_address;            // join: the host's address
+    uint32_t online_port = 47620;
 };
 
 Settings& Get();

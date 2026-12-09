@@ -402,7 +402,9 @@ void DrawPanel(Surface& s, Panel& p, int x, int y, int u) {
     // the tabs, an underline in the accent under the shown one, a white outline while the selection is on them
     int ty = y + u * 165 / 100, th = u * 78 / 100, tw = u * 36 / 10;
     HFONT fb = Title(u * 56 / 100);
-    for (int t = 0; t < kPages; t++) {
+    int ntabs = p.tabs.empty() ? int(kPages) : std::min(int(p.tabs.size()), 4);
+    for (int t = 0; t < ntabs; t++) {
+        const char* tab_name = p.tabs.empty() ? kPageName[t] : p.tabs[t].c_str();
         RECT r{bx + t * (tw + u / 4), ty, bx + t * (tw + u / 4) + tw, ty + th};
         p.tab_rect[t] = r;
         bool shown = t == p.tab;
@@ -410,10 +412,10 @@ void DrawPanel(Surface& s, Panel& p, int x, int y, int u) {
             VGradient(s, r, {44, 62, 112}, {22, 32, 66});
             Fill(s, {r.left, r.bottom - std::max(3, u / 12), r.right, r.bottom}, kRed);
             if (p.tab_focus) Frame(s, r, kTextHi, std::max(2, u / 16));
-            FireText(s, r, kPageName[t], fb, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            FireText(s, r, tab_name, fb, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         } else {
             Tint(s, r, RGB(30, 44, 84), 0.6f);
-            Text(s, r, kPageName[t], fb, kSteelDim, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            Text(s, r, tab_name, fb, kSteelDim, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
     }
     DeleteObject(fb);

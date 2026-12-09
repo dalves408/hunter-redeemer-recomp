@@ -60,6 +60,11 @@ void Load() {
     s.widescreen = t["widescreen"].value_or(s.widescreen);
     s.keyboard = t["keyboard"].value_or(s.keyboard);
     s.join_ip = t["join_ip"].value_or(s.join_ip);
+    s.online_role = std::min(t["online_role"].value_or(s.online_role), 1u);
+    s.online_name = t["online_name"].value_or(s.online_name);
+    s.online_players = std::clamp(t["online_players"].value_or(s.online_players), 1u, 3u);
+    s.online_address = t["online_address"].value_or(s.online_address);
+    s.online_port = std::clamp(t["online_port"].value_or(s.online_port), 1u, 65534u);
     for (const Option& o : kGame.options) {
         if (o.flag) *o.flag = t[o.key].value_or(*o.flag);
         else *o.value = t[o.key].value_or(*o.value);
@@ -85,7 +90,12 @@ toml::table Table() {
                   {"vibration", s.rumble},
                   {"widescreen", s.widescreen},
                   {"keyboard", s.keyboard},
-                  {"join_ip", s.join_ip}};
+                  {"join_ip", s.join_ip},
+                  {"online_role", int64_t(s.online_role)},
+                  {"online_name", s.online_name},
+                  {"online_players", int64_t(s.online_players)},
+                  {"online_address", s.online_address},
+                  {"online_port", int64_t(s.online_port)}};
     for (const Option& o : kGame.options) {
         if (o.flag) t.insert(o.key, *o.flag);
         else t.insert(o.key, int64_t(*o.value));

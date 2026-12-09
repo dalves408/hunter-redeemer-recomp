@@ -91,8 +91,9 @@ struct Panel {
     bool hint_alert = false;     // in the accent colour (unsaved changes, a question)
     std::vector<Button> buttons; // config.exe: PLAY, SAVE, ...
     bool strip = true;           // Kaylie and the logo at the left
+    std::vector<std::string> tabs;  // the tabs' names; empty: kPageName
     RECT rect{};                 // drawn here
-    RECT tab_rect[kPages]{};
+    RECT tab_rect[4]{};
 };
 
 SIZE PanelSize(const Panel& p, int u);
