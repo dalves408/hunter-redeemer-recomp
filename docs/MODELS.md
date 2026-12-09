@@ -1,6 +1,8 @@
-# Character models: getting them into Blender
+# Character models: Blender and back
 
-The hunters, their weapons and the two DLC costume sets can be opened in Blender with their skeletons and textures.
+The hunters, their weapons and the two DLC costume sets can be opened in Blender with their skeletons and textures,
+edited, and exported back to the game's `.xgg` format. To get the result into the game, put it in a costume pack
+(`DLC.md`).
 Code: `tools/io_hunter_redeemer/` (a Blender add-on, also used by `tools/hr_model.py` on the command line).
 
 ## Steps
@@ -26,19 +28,32 @@ textures (`.dds`).
 - The skeleton, with the game's bone names (`pelvisR`, `lforarmR`, ...) and its bind pose. Each vertex has up to 4 bone
   weights, as the game stores them.
 
-## The game's limits
+## Exporting back to the game
 
-These matter for a model meant to go back into the game:
-- Every vertex must use only the hunter's existing bones. The animations are per bone, and the DLC costumes kept the
-  original skeletons.
-- Each mesh part (a run of triangles) uses at most 4 bones, and its vertices at most 3 stored weights. The game splits a
-  mesh into parts by bone set. An exporter has to do that split too.
-- Positions and texture coordinates are stored as 16-bit numbers scaled to the mesh's bounds, so detail finer than about
-  1/65000 of the model's size is lost.
+In Blender: select the edited mesh, then File > Export > Hunter Redeemer model (.xgg) and pick the game mesh it replaces
+(e.g. `mypack/KAYLIE2/KAYLIE.xgg`, see `DLC.md`). The first time, the old file is kept as `.xgg.bak`. Elsewhere: export
+glTF binary and run `python -I tools/hr_model.py xgg <model.glb> <game mesh.xgg> [out.xgg]`.
+
+The exporter keeps the replaced mesh's skeleton (`.akc`, unchanged) and its material names:
+- Bones are matched by name, so keep the imported armature and its bone names. New parts must be weighted to existing
+  bones (vertex groups named as the bones), as the game's animations are per bone.
+- Materials are matched by name (Blender's `.001` copies count as the original): each face must use one of the mesh's
+  imported materials. A new texture means repainting that material's `.dds` (`DLC.md`).
+- Leave the armature's rest pose as imported. The mesh is taken as it stands in the rest pose.
+
+What it does for the game's limits:
+- At most 4 bones per vertex (the strongest 4 are kept).
+- Parts of at most 4 bones: each material's triangles are grouped into parts by the bones they use, and a buffer per bone
+  count (a part with n bones in a buffer storing n - 1 weights, as the game's files do).
+- Positions and texture coordinates as 16-bit numbers scaled to each buffer's range (about 0.1 mm on a character).
+
+Tested: the writer rebuilds all 108 of the game's and the DLC's meshes byte for byte; an imported, exported mesh lands
+within 0.1 mm of the original with its weights; Kaylie with a spike added on her head in Blender, exported and packed,
+plays in the game with the spike following her head.
 
 ## Not done yet
 
-- Writing `.xgg` back out (the exporter), and building a costume package (`.CHP` + `content.jam`).
+- New materials or a new skeleton (a mesh keeps the replaced one's).
 - The base game's crossbow (`PRIEST/COSBOW*.xgg`): its geometry is stored in another way (the DLC's copies, with
   `.v00`/`.i00` files, work).
 - Animations (`.xka`).

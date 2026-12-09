@@ -43,7 +43,8 @@ A pack can hold several costumes (one `.chp` and folder each, for any hunters).
 - `contentimage.xbx`: the 64x64 icon.
 - a costume's `.chp`: `AssetName`, `Type "Hunter"`, `BaseType` (which hunter it dresses), `Folder`.
 
-## Still to do
+## New models
 
-New body or weapon meshes need the `.xgg` exporter (`MODELS.md`); until then a costume reuses an existing costume's
-meshes with new textures.
+A costume's meshes (the body `KAYLIE.xgg`, the weapons `KYSWD.xgg`, ...) can be replaced with models edited in Blender:
+import the costume's mesh, edit, and export over it (`MODELS.md`), then build the pack again. Tested: Kaylie with a spike
+added on her head plays in the game, the spike following her head through the animations.

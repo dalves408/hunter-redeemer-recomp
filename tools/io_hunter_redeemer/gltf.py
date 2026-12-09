@@ -135,9 +135,9 @@ def convert(xgg_path, out_path=None, texture_dirs=()):
         image_of[tex] = len(gl['textures']) - 1
         return image_of[tex]
 
-    for name in x.materials:
+    for mi, name in enumerate(x.materials):
         m = mats.get(name, {})
-        mat = {'name': name, 'pbrMetallicRoughness': {'metallicFactor': 0.0, 'roughnessFactor': 0.8}}
+        mat = {'name': name or f'#{mi}', 'pbrMetallicRoughness': {'metallicFactor': 0.0, 'roughnessFactor': 0.8}}
         if m.get('texture'):
             t = image(m['texture'])
             if t is not None:

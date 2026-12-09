@@ -52,6 +52,9 @@ class VertexBuffer:
     pos_offset: tuple = (0, 0, 0)
     uv_scale: tuple = (1, 1)
     uv_offset: tuple = (0, 0)
+    group: int = 0  # the u16 at +0x22 of its record (0-3; its meaning is unknown, kept as it was)
+    centre: tuple = (0, 0, 0)  # the mean of its vertices
+    raw: list = field(default_factory=list)  # per vertex: (short[3], weight bytes, packed normal, short[2])
     positions: list = field(default_factory=list)
     normals: list = field(default_factory=list)
     uvs: list = field(default_factory=list)
@@ -80,11 +83,12 @@ class Xgg:
         s2_size, s3_size = struct.unpack_from('<II', d, 0x58)
         s1, s2 = 0x68, 0x68 + s1_size
         s3 = s2 + s2_size
-        self.materials = [d[s1 + i * 16:s1 + i * 16 + 16].split(b'\0')[0].decode('latin-1')
-                          for i in range(names_bytes // 16)]
+        self.material_raw = [d[s1 + i * 16:s1 + i * 16 + 16] for i in range(names_bytes // 16)]
+        self.materials = [r.split(b'\0')[0].decode('latin-1') for r in self.material_raw]
         o = s1 + names_bytes
         n_parts, _, self.n_materials = struct.unpack_from('<III', d, o)
-        self.object_name = d[o + 12:o + 24].split(b'\0')[0].decode('latin-1')
+        self.object_raw = d[o + 12:o + 24]
+        self.object_name = self.object_raw.split(b'\0')[0].decode('latin-1')
         o += 24
         self.parts = []
         for _ in range(n_parts):
@@ -97,7 +101,10 @@ class Xgg:
         for i in range(n_vb):
             r = struct.unpack_from('<IIII', d, s1 + vb_table + 4 + i * 0x3C)
             stride = struct.unpack_from('<I', d, s1 + vb_table + 4 + i * 0x3C + 0x34)[0]
-            self.vbs.append(VertexBuffer(r[0], r[1], r[2], r[3], stride))
+            vb = VertexBuffer(r[0], r[1], r[2], r[3], stride)
+            vb.group = struct.unpack_from('<H', d, s1 + vb_table + 4 + i * 0x3C + 0x1E)[0]
+            vb.centre = struct.unpack_from('<3f', d, s1 + vb_table + 4 + i * 0x3C + 0x20)
+            self.vbs.append(vb)
         # section 2: the matrices, then the indices
         for i, vb in enumerate(self.vbs):
             m = s2 + i * 0xA0 + 0x20
@@ -119,8 +126,10 @@ class Xgg:
                 vb.positions.append(tuple(c * s + f for c, s, f in zip((x, y, z), vb.pos_scale, vb.pos_offset)))
                 w = list(d[v + 6:v + 6 + vb.weights])
                 n = v + 6 + vb.weights
-                vb.normals.append(unpack_normal(struct.unpack_from('<I', d, n)[0]))
+                packed = struct.unpack_from('<I', d, n)[0]
+                vb.normals.append(unpack_normal(packed))
                 u, t = struct.unpack_from('<2h', d, n + 4)
+                vb.raw.append(((x, y, z), bytes(w), packed, (u, t)))
                 vb.uvs.append((u * vb.uv_scale[0] + vb.uv_offset[0], t * vb.uv_scale[1] + vb.uv_offset[1]))
                 ws = [c / 255.0 for c in w]
                 vb.weight_values.append(ws + [max(0.0, 1.0 - sum(ws))])
@@ -136,6 +145,66 @@ class Xgg:
             ix = part.indices
             for t in range(0, len(ix) - 2, 3):
                 yield part, tuple(part.first_vertex + ix[t + k] for k in range(3))
+
+
+def write(materials_raw, object_raw, parts, vbs):
+    """An .xgg file from stored values: material names (16 bytes each), the object's name (12 bytes), the parts
+    (Part: vb, first_vertex, vertex_count, material, bones counted from 1, indices from the part's first vertex) and
+    the vertex buffers (VertexBuffer: weights, group, centre, pos/uv scale and offset, raw vertices). Rebuilds the
+    game's own meshes byte for byte."""
+    names = b''.join(materials_raw)
+    n_vb = len(vbs)
+    obj = struct.pack('<III', len(parts), 0, len(materials_raw)) + bytes(object_raw).ljust(12, b'\0')[:12]
+    # the triangles: in the parts' order, or where the parts say (the game's meshes do not always store them in order)
+    order = list(parts)
+    if all(isinstance(p.first_index, int) and p.first_index >= 0 for p in parts):
+        order.sort(key=lambda p: p.first_index)
+    first_index = 0
+    for p in order:
+        p.first_index = first_index
+        first_index += len(p.indices)
+    part_bytes = b''
+    for p in parts:
+        n_i = len(p.indices)
+        bones = bytes(p.bones) + bytes(4 - len(p.bones))
+        part_bytes += struct.pack('<IIiIIIHHHHHH', p.vb, 0, -1, p.first_vertex, p.first_index, n_i, 1,
+                                  p.vertex_count, 0x11, p.material, n_i // 3, len(p.bones)) + bones + bytes(4)
+    vb_table = len(names) + len(obj) + len(part_bytes)
+    table = b''
+    for i, vb in enumerate(vbs):
+        skinned = vb.weights > 0
+        table += struct.pack('<IIIIIIIIHH3fIII', 0, len(vb.raw), 0x8A80 if skinned else 0x8880, vb.weights,
+                             0x20000A1D if skinned else 0x2000001D, 1, 0x1D, 0, 0, vb.group, *vb.centre, i, 0,
+                             14 + vb.weights)
+    ib_desc = vb_table + len(table)
+    table += struct.pack('<II', 0x40, first_index)
+    end = vb_table + len(table)
+    s1 = names + obj + part_bytes + table
+    s1 += bytes(((0x68 + len(s1) + 31) & ~31) - 0x68 - len(s1))  # section 2 starts on 32 bytes
+    s2 = b''
+    for vb in vbs:
+        ps, po, us, uo = vb.pos_scale, vb.pos_offset, vb.uv_scale, vb.uv_offset
+        s2 += struct.pack('<I', 1) + bytes(28)
+        s2 += struct.pack('<16f', ps[0], 0, 0, 0, 0, ps[1], 0, 0, 0, 0, ps[2], 0, po[0], po[1], po[2], 1)
+        s2 += struct.pack('<16f', us[0], 0, 0, 0, 0, us[1], 0, 0, 0, 0, us[0], 0, uo[0], uo[1], 0, 1)
+    ib_data = len(s2)
+    s2 += struct.pack('<HH', 1, 1) + bytes(8)
+    s2 += struct.pack(f'<{first_index}H', *[i for p in order for i in p.indices])
+    s2 += bytes(-len(s2) % 4)
+    s3 = bytearray()
+    for vb in vbs:
+        s3 += bytes(-len(s3) % 4)
+        for pos, w, n, uv in vb.raw:
+            s3 += struct.pack('<3h', *pos) + bytes(w) + struct.pack('<I2h', n, *uv)
+    s3 += bytes(-len(s3) % 4)
+    head = bytearray(0x68)
+    head[0:8] = b'HVSIXGG\0'
+    size = 0x68 + len(s1) + len(s2) + len(s3)
+    struct.pack_into('<HHIIIII', head, 8, 2, 11, size, 0x4BD900, 0x400, len(s1), 0)
+    struct.pack_into('<8I', head, 0x20, 1, len(names), n_vb, vb_table, 1, ib_desc, 0, end)
+    struct.pack_into('<I', head, 0x40, len(s2))
+    struct.pack_into('<IIIII', head, 0x54, ib_data, len(s2), len(s3), 0, len(s3))
+    return bytes(head) + s1 + s2 + bytes(s3)
 
 
 def write_obj(x, out):
