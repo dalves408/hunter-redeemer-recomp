@@ -2702,6 +2702,18 @@ void D3D11Backend::CaptureDraw(const State& s, uint32_t prim, uint32_t count, co
         const auto& m = s.transforms[256 + w];
         fprintf(cap_, " w%zu (%.2f %.2f %.2f)", w, m[12], m[13], m[14]);
     }
+    if (!s.ps) {
+        // the fixed function colour setup: lighting, material sources, ambient, texture factor, stages 0 and 1
+        const auto& m = s.material;
+        fprintf(cap_, " ff light %u cv %u src %u %u %u amb %08X tf %08X mat d(%.2f %.2f %.2f %.2f) a(%.2f %.2f %.2f) "
+                      "e(%.2f %.2f %.2f)",
+                s.rs[kRsLighting], s.rs[kRsColorVertex], s.rs[kRsDiffuseMaterialSource],
+                s.rs[kRsAmbientMaterialSource], s.rs[kRsEmissiveMaterialSource], s.rs[kRsAmbient],
+                s.rs[kRsTextureFactor], m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[12], m[13], m[14]);
+        for (int t = 0; t < 2; t++)
+            fprintf(cap_, " s%d c %u %X %X a %u %X %X", t, s.tss[t][kTssColorOp], s.tss[t][kTssColorArg1],
+                    s.tss[t][kTssColorArg2], s.tss[t][kTssAlphaOp], s.tss[t][kTssAlphaArg1], s.tss[t][kTssAlphaArg2]);
+    }
     CaptureTextures(s, stages);
 }
 
@@ -3050,6 +3062,21 @@ void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     ID3D11Query* query = BeginCountedDraw(s);
     DrawGeometry(a);
     EndCountedDraw(query);
+
+    // developer: XBE_CAPTURE_DRAWS=<first>-<last> saves the target after each of those draws of a captured frame
+    if (cap_ && bound_rt_) {
+        static const auto range = [] {
+            std::pair<uint32_t, uint32_t> r{1, 0};
+            if (const char* e = std::getenv("XBE_CAPTURE_DRAWS")) std::sscanf(e, "%u-%u", &r.first, &r.second);
+            return r;
+        }();
+        uint32_t i = cap_i_ - 1;
+        if (i >= range.first && i <= range.second) {
+            char name[24];
+            snprintf(name, sizeof(name), "after_%04u", i);
+            CapSave(*bound_rt_, name);
+        }
+    }
 }
 
 // a frame with at least this many 3D draws to the screen is gameplay (the warehouse draws about 280, the main menu 21)

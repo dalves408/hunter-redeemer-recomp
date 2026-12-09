@@ -176,3 +176,23 @@ X86_FUNC(sub_001AF7E0) {
     g_swapped_at_once = false;
     __imp__sub_001AF7E0(ctx, base);
 }
+
+// --- downloadable content (the costumes from Xbox Live) ---------------------------------------------------------------
+//
+// A content package (E:\TDATA\5655002d\$c\<offering id>: content.jam, ContentMeta.xbx, contentimage.xbx) is checked
+// as it loads: XAPI's XLoadContentSignatures (0xE401E) reads ContentMeta.xbx through 0xE3D14, which, when its third
+// argument asks it to, computes the header's keyed signature (0xE3C2F: an HMAC from the console's own signature keys)
+// and compares it with the one Xbox Live wrote. This kernel does not have the console's keys (they are not ours to
+// ship), so genuine packages failed it and the game said "The costume appears to be damaged. Do you want to download
+// it again?". The keyed check is skipped; the rest still runs: the header's size and magic, and the SHA-1 of the
+// signature list against the digest in the header, which needs no key.
+X86_EXTERN_FUNC(__imp__sub_000E3D14);
+X86_FUNC(sub_000E3D14) {
+    // stdcall (file, title id, verify, header): the verify flag is the third argument
+    if (X86_MEM32(ctx.esp + 12)) {
+        static int n = 0;
+        if (n++ < 4) LOGR("content: ContentMeta.xbx accepted without the console key signature");
+        X86_MEM32(ctx.esp + 12) = 0;
+    }
+    __imp__sub_000E3D14(ctx, base);
+}

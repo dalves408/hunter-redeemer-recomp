@@ -779,23 +779,35 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
         s += "    float4 ip = float4(" + v(0, "float4(0,0,0,1)") + ".xyz, 1);\n";
         if (f.blend) {
             // the console's skinning: position and normal through 2 to 4 world matrices weighted by v1, the last
-            // weight 1 less the others for the odd modes, summed in view space, then projected
+            // weight 1 less the others for the odd modes, summed in view space, then projected. Positions are
+            // summed with all four components, as the hardware does: a world matrix may project (Hunter: Redeemer
+            // flattens its characters onto the floor for their shadows with a planar projection in the bone
+            // matrices), and dropping w squashed those shadows to a thin line
             int mats = int(f.blend + 1) / 2 + 1;
             bool implied = f.blend & 1;
             s += "    float4 bw = " + v(1, "float4(0,0,0,0)") + ";\n";
             s += "    float4 in_n = float4(" + v(2, "float4(0,0,0,0)") + ".xyz, 0);\n";
-            s += "    float3 vp = 0, vn = 0;\n    float wl = 1;\n";
+            s += "    float4 vp4 = 0;\n    float3 vn = 0;\n    float wl = 1;\n";
             for (int k = 0; k < mats; k++) {
                 std::string m = k ? F("wvb[%d]", k - 1) : "wv", mn = k ? F("wvnb[%d]", k - 1) : "wvn";
                 std::string w = implied && k == mats - 1 ? "wl" : F("bw[%d]", k);
-                s += F("    vp += %s * mul(ip, %s).xyz;\n    vn += %s * mul(in_n, %s).xyz;\n", w.c_str(), m.c_str(), w.c_str(),
+                s += F("    vp4 += %s * mul(ip, %s);\n    vn += %s * mul(in_n, %s).xyz;\n", w.c_str(), m.c_str(), w.c_str(),
                        mn.c_str());
                 if (implied && k < mats - 1) s += F("    wl -= bw[%d];\n", k);
             }
-            s += "    float4 cp = mul(float4(vp, 1), projvp);\n";
+            // projected undivided, as the hardware does (dividing first flipped the vertices behind the shadow's
+            // projection); lighting, texture generation and the fog distance use the divided position (from the
+            // undivided z, the shadows' fog distance was far too large and they came out fog coloured)
+            s += "    float4 cp = mul(vp4, projvp);\n";
+            s += "    float3 vp = vp4.w != 0 ? vp4.xyz / vp4.w : vp4.xyz;\n";
+            s += "    float fogz = vp4.w != 0 ? cp.z / vp4.w : cp.z;\n";
         } else {
+            // as above: a world matrix may project (the weapons' shadows), so the fog distance and lighting use the
+            // position divided by its view space w (w is 1 for everything else)
             s += "    float4 cp = mul(ip, wvp);\n";
-            s += "    float3 vp = mul(ip, wv).xyz;\n";
+            s += "    float4 vp4 = mul(ip, wv);\n";
+            s += "    float fogz = vp4.w != 0 ? cp.z / vp4.w : cp.z;\n";
+            s += "    float3 vp = vp4.w != 0 ? vp4.xyz / vp4.w : vp4.xyz;\n";
             s += "    float3 vn = mul(float4(" + v(2, "float4(0,0,0,0)") + ".xyz, 0), wvn).xyz;\n";
         }
         if (f.light & 8) s += "    vn = dot(vn, vn) > 0 ? normalize(vn) : vn;\n";
@@ -879,7 +891,7 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     o.tc1 = oT1;
     o.tc2 = oT2;
     o.tc3 = oT3;
-    o.fogamt = fogfactor(abs(cp.z));
+    o.fogamt = fogfactor(abs(fogz));
     return o;
 }
 )";
