@@ -2,7 +2,19 @@
 #include "hunter_ui.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <string>
+#include <vector>
+
+// GDI+ wants min and max, which NOMINMAX takes away
+namespace Gdiplus {
+using std::max;
+using std::min;
+}  // namespace Gdiplus
+#include <objidl.h>
+#include <gdiplus.h>
+#pragma comment(lib, "gdiplus.lib")
 
 #include "ui_resources.h"
 
@@ -379,6 +391,432 @@ Layout Measure(const Panel& p, int u) {
 
 }  // namespace
 
+// --- the chat (from NHL Hitz Pro's nhl_ui.c page_chat): GDI+ for the round shapes and smooth text -------------------
+// Laid out in Hitz Pro's units: the card is 624 wide; k turns them into pixels.
+
+const char* const kDial[8] = {"abcd", "efgh", "ijkl", "mnop", "qrst", "uvwx", "yz.,", "?!'-"};
+
+namespace {
+
+namespace gp = Gdiplus;
+
+void GdipStart() {
+    static ULONG_PTR token = [] {
+        gp::GdiplusStartupInput in;
+        ULONG_PTR t = 0;
+        gp::GdiplusStartup(&t, &in, nullptr);
+        return t;
+    }();
+    (void)token;
+}
+
+gp::Color Col(uint32_t rgb, int a = 255) { return gp::Color(BYTE(a), BYTE(rgb >> 16), BYTE(rgb >> 8), BYTE(rgb)); }
+std::wstring Wide(const std::string& s) { return std::wstring(s.begin(), s.end()); }
+
+enum Align { kLeft, kCenter, kRight };
+enum Weight { kReg, kSemi, kBold };
+
+// a card's drawing: Hitz Pro's units from (ox, oy), k pixels each
+struct Pen2 {
+    gp::Graphics& g;
+    float ox, oy, k;
+    float X(float x) const { return ox + x * k; }
+    float Y(float y) const { return oy + y * k; }
+
+    void RRectPath(gp::GraphicsPath& p, float x0, float y0, float x1, float y1, float r) const {
+        r = std::min({r, (x1 - x0) / 2, (y1 - y0) / 2}) * k;
+        float a = X(x0), b = Y(y0), c = X(x1), d = Y(y1), dd = std::max(r * 2, 0.5f);
+        p.AddArc(a, b, dd, dd, 180, 90);
+        p.AddArc(c - dd, b, dd, dd, 270, 90);
+        p.AddArc(c - dd, d - dd, dd, dd, 0, 90);
+        p.AddArc(a, d - dd, dd, dd, 90, 90);
+        p.CloseFigure();
+    }
+    void RRect(float x0, float y0, float x1, float y1, float r, uint32_t rgb, int a = 255) const {
+        gp::GraphicsPath p;
+        RRectPath(p, x0, y0, x1, y1, r);
+        gp::SolidBrush b(Col(rgb, a));
+        g.FillPath(&b, &p);
+    }
+    void RRectLine(float x0, float y0, float x1, float y1, float r, float w, uint32_t rgb) const {
+        gp::GraphicsPath p;
+        RRectPath(p, x0, y0, x1, y1, r);
+        gp::Pen pen(Col(rgb), w * k);
+        g.DrawPath(&pen, &p);
+    }
+    void Rect(float x0, float y0, float x1, float y1, uint32_t rgb) const {
+        gp::SolidBrush b(Col(rgb));
+        g.FillRectangle(&b, X(x0), Y(y0), (x1 - x0) * k, (y1 - y0) * k);
+    }
+    void Line(float x0, float y0, float x1, float y1, float w, uint32_t rgb) const {
+        gp::Pen pen(Col(rgb), w * k);
+        g.DrawLine(&pen, X(x0), Y(y0), X(x1), Y(y1));
+    }
+    void Circle(float cx, float cy, float r, uint32_t rgb) const {
+        gp::SolidBrush b(Col(rgb));
+        g.FillEllipse(&b, X(cx - r), Y(cy - r), 2 * r * k, 2 * r * k);
+    }
+    void Tri(float x0, float y0, float x1, float y1, float x2, float y2, uint32_t rgb) const {
+        gp::PointF p[3] = {{X(x0), Y(y0)}, {X(x1), Y(y1)}, {X(x2), Y(y2)}};
+        gp::SolidBrush b(Col(rgb));
+        g.FillPolygon(&b, p, 3);
+    }
+    void Poly(const std::vector<gp::PointF>& p, uint32_t rgb, uint32_t edge = 0, float w = 0) const {
+        gp::SolidBrush b(Col(rgb));
+        g.FillPolygon(&b, p.data(), int(p.size()));
+        if (w > 0) {
+            gp::Pen pen(Col(edge), w * k);
+            g.DrawPolygon(&pen, p.data(), int(p.size()));
+        }
+    }
+    gp::Font Font(float size, Weight w) const {
+        return gp::Font(w == kReg ? L"Segoe UI" : w == kSemi ? L"Segoe UI Semibold" : L"Segoe UI", size * k,
+                        w == kBold ? gp::FontStyleBold : gp::FontStyleRegular, gp::UnitPixel);
+    }
+    float Width(const std::string& s, float size, Weight w) const {
+        if (s.empty()) return 0;
+        gp::Font f = Font(size, w);
+        gp::RectF out;
+        std::wstring ws = Wide(s);
+        gp::StringFormat fmt(gp::StringFormat::GenericTypographic());
+        fmt.SetFormatFlags(fmt.GetFormatFlags() | gp::StringFormatFlagsMeasureTrailingSpaces);
+        g.MeasureString(ws.c_str(), int(ws.size()), &f, gp::PointF(0, 0), &fmt, &out);
+        return out.Width / k;
+    }
+    // text centred on y; maxw > 0 ends it with dots past that width
+    void Text(float x, float y, const std::string& s, float size, uint32_t rgb, Weight w, Align al, float maxw = 0) const {
+        if (s.empty()) return;
+        gp::Font f = Font(size, w);
+        gp::SolidBrush b(Col(rgb));
+        gp::StringFormat fmt(gp::StringFormat::GenericTypographic());
+        fmt.SetFormatFlags(fmt.GetFormatFlags() | gp::StringFormatFlagsNoWrap | gp::StringFormatFlagsMeasureTrailingSpaces);
+        fmt.SetTrimming(gp::StringTrimmingEllipsisCharacter);
+        fmt.SetLineAlignment(gp::StringAlignmentCenter);
+        fmt.SetAlignment(al == kLeft ? gp::StringAlignmentNear : al == kCenter ? gp::StringAlignmentCenter : gp::StringAlignmentFar);
+        float wpx = (maxw > 0 ? maxw : 2000) * k, hpx = size * 2 * k;
+        float left = al == kLeft ? X(x) : al == kCenter ? X(x) - wpx / 2 : X(x) - wpx;
+        std::wstring ws = Wide(s);
+        g.DrawString(ws.c_str(), int(ws.size()), &f, gp::RectF(left, Y(y) - hpx / 2, wpx, hpx), &fmt, &b);
+    }
+};
+
+// word wrap into at most maxn lines of maxw; a word longer than a line is cut; more than fits ends with dots
+std::vector<std::string> Wrap(const Pen2& c, const std::string& text, float size, Weight w, float maxw, int maxn,
+                              float* widest) {
+    std::vector<std::string> out;
+    std::string cur;
+    size_t at = 0;
+    bool more = false;
+    while (at < text.size()) {
+        while (at < text.size() && text[at] == ' ') at++;
+        if (at >= text.size()) break;
+        size_t e = text.find(' ', at);
+        std::string word = text.substr(at, e == std::string::npos ? std::string::npos : e - at);
+        std::string t = cur.empty() ? word : cur + " " + word;
+        if (c.Width(t, size, w) <= maxw) {
+            cur = t;
+            at += word.size();
+            continue;
+        }
+        if (!cur.empty()) {
+            if (int(out.size()) == maxn) { more = true; break; }
+            out.push_back(cur);
+            cur.clear();
+            continue;
+        }
+        size_t n = 1;
+        while (n < word.size() && c.Width(word.substr(0, n + 1), size, w) <= maxw) n++;
+        if (int(out.size()) == maxn) { more = true; break; }
+        out.push_back(word.substr(0, n));
+        at += n;
+    }
+    if (!cur.empty()) {
+        if (int(out.size()) < maxn) out.push_back(cur);
+        else more = true;
+    }
+    if (more && !out.empty() && out.back().size() > 3) out.back().replace(out.back().size() - 3, 3, "...");
+    *widest = 0;
+    for (const std::string& l : out) *widest = std::max(*widest, c.Width(l, size, w));
+    return out;
+}
+
+// a message bubble with its tail at the bottom corner; its height, -1 when it does not fit under top_limit
+float Bubble(const Pen2& c, float bottom, float xl, float xr, float top_limit, bool mine, const std::string& s, float size,
+             float maxw) {
+    const float padx = 13, pady = 6, lh = size * 1.3f;
+    float widest;
+    std::vector<std::string> ln = Wrap(c, s, size, kReg, maxw, 4, &widest);
+    if (ln.empty()) return 0;
+    float bw = widest + 2 * padx, bh = ln.size() * lh + 2 * pady;
+    if (bottom - bh < top_limit) return -1;
+    uint32_t fill = mine ? 0x0A84FF : 0xE5E5EA, ink = mine ? 0xFFFFFF : 0x111114;
+    float y0 = bottom - bh, x0, x1;
+    if (mine) {
+        x1 = xr;
+        x0 = x1 - bw;
+    } else {
+        x0 = xl;
+        x1 = x0 + bw;
+    }
+    c.RRect(x0, y0, x1, bottom, 18, fill);
+    if (mine) c.Tri(x1 - 10, bottom - 14, x1 + 7, bottom + 1, x1 - 18, bottom - 2, fill);
+    else c.Tri(x0 + 10, bottom - 14, x0 - 7, bottom + 1, x0 + 18, bottom - 2, fill);
+    for (size_t i = 0; i < ln.size(); i++) c.Text(x0 + padx, y0 + pady + lh * i + lh / 2, ln[i], size, ink, kReg, kLeft);
+    return bh;
+}
+
+// a dark key cap with a button's name, then what it does
+void Keycap(const Pen2& c, float x, float y, const char* key, const char* what) {
+    float w = c.Width(key, 12, kBold) + 12;
+    c.RRect(x, y - 10, x + w, y + 10, 6, 0x282E3A);
+    c.Text(x + 6, y, key, 12, 0xFFFFFF, kBold, kLeft);
+    c.Text(x + w + 6, y, what, 13.5f, 0x464E5A, kReg, kLeft);
+}
+
+uint32_t PadCol(int k) {  // A B X Y
+    static const uint32_t col[4] = {0x5DB043, 0xE0443C, 0x2F7FD8, 0xF2B824};
+    return col[k];
+}
+
+uint32_t Mix(uint32_t a, uint32_t b, float t) {
+    auto ch = [&](int s) { return uint32_t(((a >> s) & 255) + (int(((b >> s) & 255)) - int((a >> s) & 255)) * t) & 255; };
+    return ch(16) << 16 | ch(8) << 8 | ch(0);
+}
+
+// the pad's letter dial: 8 slices around a puck, the slice the left stick points at in gold with its letters on the
+// face buttons; the key caps beside it; the words to take above the message box
+void Dial(const Pen2& c, const Chat& ch, float dy, float words_y) {
+    static const float DX[4] = {0, 1, -1, 0}, DY[4] = {1, 0, 0, -1};  // A bottom, B right, X left, Y top
+    const float cx = 232, cy = 154 + dy, R = 92, r0 = 28, pi = 3.14159265f;
+    for (int i = 0; i < 8; i++) {
+        float a0 = (-90 + i * 45 - 22.5f) * pi / 180, a1 = a0 + 45 * pi / 180;
+        std::vector<gp::PointF> p;
+        for (int k = 0; k <= 16; k++) {
+            float a = a0 + (a1 - a0) * k / 16;
+            p.push_back({c.X(cx + R * std::cos(a)), c.Y(cy + R * std::sin(a))});
+        }
+        for (int k = 0; k <= 2; k++) {
+            float a = a1 - (a1 - a0) * k / 2;
+            p.push_back({c.X(cx + r0 * std::cos(a)), c.Y(cy + r0 * std::sin(a))});
+        }
+        c.Poly(p, i == ch.dial_slice ? 0xFFD65A : i % 2 ? 0xE2E7EF : 0xEAEEF4, 0xC8CFDA, 1);
+    }
+    c.Circle(cx, cy, r0 - 3, 0x181C24);
+    float px = 0, py = 0;
+    if (ch.dial_slice >= 0) {
+        float a = (-90 + ch.dial_slice * 45) * pi / 180;
+        px = 13 * std::cos(a);
+        py = 13 * std::sin(a);
+    }
+    c.Circle(cx + px, cy + py, 7, 0xFFC428);
+    for (int i = 0; i < 8; i++) {
+        float a = (-90 + i * 45) * pi / 180;
+        float mx = cx + 62 * std::cos(a), my = cy + 62 * std::sin(a);
+        bool big = i == ch.dial_slice;
+        float off = big ? 17.f : 13.f;
+        for (int k = 0; k < 4 && kDial[i][k]; k++) {
+            char l = kDial[i][k];
+            if (ch.dial_caps && l >= 'a' && l <= 'z') l = char(l - 32);
+            std::string s(1, l);
+            float x = mx + DX[k] * off, y = my + DY[k] * off;
+            if (big) {
+                c.Circle(x, y, 11, PadCol(k));
+                c.Text(x, y + 0.5f, s, 15, k == 0 || k == 3 ? 0x0C1E08 : 0xFFFFFF, kBold, kCenter);
+            } else {
+                c.Text(x, y, s, 13.5f, Mix(PadCol(k), 0, 0.25f), kSemi, kCenter);
+            }
+        }
+    }
+    float ky = 78 + dy;
+    Keycap(c, 12, ky, "L-STICK", "letters");
+    Keycap(c, 12, ky + 26, "LB", "delete");
+    Keycap(c, 12, ky + 52, "RB", "space");
+    Keycap(c, 12, ky + 78, "LT", ch.dial_caps ? "small" : "capitals");
+    Keycap(c, 12, ky + 104, "START", "send");
+    Keycap(c, 12, ky + 130, "BACK", "done");
+    Keycap(c, 12, ky + 156, "R-STICK", "a word");
+    // the words: flick the right stick left, up or right
+    const float cw = 100, gap = 8, x = 178 - (3 * cw + 2 * gap) / 2;
+    for (size_t i = 0; i < ch.words.size() && i < 3; i++) {
+        float x0 = x + i * (cw + gap), x1 = x0 + cw, ax = x0 + 16, ay = words_y;
+        c.RRect(x0, ay - 11, x1, ay + 11, 11, 0xFFFFFF);
+        c.RRectLine(x0, ay - 11, x1, ay + 11, 11, 1.4f, 0x0A84FF);
+        if (i == 0) c.Tri(ax - 5, ay, ax + 4, ay - 5, ax + 4, ay + 5, 0x0A84FF);
+        else if (i == 1) c.Tri(ax, ay - 5, ax + 5, ay + 4, ax - 5, ay + 4, 0x0A84FF);
+        else c.Tri(ax + 5, ay, ax - 4, ay - 5, ax - 4, ay + 5, 0x0A84FF);
+        c.Text((x0 + x1) / 2 + 6, ay, ch.words[i], 14, 0x141820, kSemi, kCenter, cw - 30);
+    }
+}
+
+// the messages, newest at the bottom (y), up to top
+void Lines(const Pen2& c, const Chat& ch, float xl, float xr, float y, float top, float size, float maxw) {
+    for (int i = int(ch.lines.size()) - 1; i >= 0; i--) {
+        const ChatLine& l = ch.lines[size_t(i)];
+        if (l.who == 2) {
+            if (y - 20 < top) break;
+            c.Text((xl + xr) / 2, y - 10, l.text, size - 3, 0x78808C, kReg, kCenter, xr - xl);
+            y -= 27;
+            continue;
+        }
+        bool named = l.who == 0 && !l.name.empty();
+        float h = Bubble(c, y, xl, xr, top + (named ? 17 : 0), l.who == 1, l.text, size, maxw);
+        if (h < 0) break;
+        if (named) {
+            c.Text(xl + 6, y - h - 9, l.name, size - 3.5f, l.color ? l.color : 0x5A626E, kSemi, kLeft, xr - xl);
+            h += 17;
+        }
+        y -= h + 7;
+    }
+}
+
+void PhoneChip(const Pen2& c, const Chat& ch, float y) {
+    const float x0 = 544, x1 = 612;
+    bool on = ch.phone == 2;
+    c.RRect(x0, y - 8, x1, y + 8, 8, on ? 0x0A84FF : 0xFFFFFF);
+    c.RRectLine(x0, y - 8, x1, y + 8, 8, 1.4f, 0x0A84FF);
+    c.RRect(x0 + 9, y - 5.5f, x0 + 16, y + 5.5f, 1.5f, on ? 0xFFFFFF : 0x0A84FF);
+    c.RRect(x0 + 10.4f, y - 4, x0 + 14.6f, y + 3, 0.5f, on ? 0x0A84FF : 0xFFFFFF);
+    c.Text(x0 + 21, y, "PHONE", 11, on ? 0xFFFFFF : 0x0A84FF, kBold, kLeft);
+}
+
+void PhoneCard(const Pen2& c, const Chat& ch, float top, float bottom) {
+    const float x0 = 18, x1 = 606, y0 = top + 4, y1 = bottom, qs = y1 - y0 - 20;
+    float tx = x0 + 12, y;
+    c.RRect(x0, y0, x1, y1, 12, 0xD6DBE3);
+    c.RRect(x0 + 1, y0 + 1, x1 - 1, y1 - 1, 11, 0xFFFFFF);
+    if (ch.qr && ch.qr_n > 0) {
+        const int n = ch.qr_n;
+        const float m = qs / float(n + 4), qx = x0 + 10 + 2 * m, qy = y0 + 10 + 2 * m;
+        gp::SolidBrush b(Col(0));
+        c.g.SetSmoothingMode(gp::SmoothingModeNone);
+        for (int j = 0; j < n; j++)
+            for (int i = 0; i < n; i++)
+                if (ch.qr[j * n + i])
+                    c.g.FillRectangle(&b, c.X(qx + i * m), c.Y(qy + j * m), m * c.k + 0.5f, m * c.k + 0.5f);
+        c.g.SetSmoothingMode(gp::SmoothingModeAntiAlias);
+        tx = x0 + 20 + qs + 6;
+    }
+    float w = x1 - tx - 12;
+    y = y0 + 26;
+    c.Text(tx, y, "Chat on your phone", 19, 0x141820, kBold, kLeft, w);
+    y += 26;
+    for (const char* l : {"Point your phone's camera at the code and", "open the link. The phone must be on this",
+                          "PC's Wi-Fi, or the same VPN (Tailscale ...).", "Nothing to install."}) {
+        c.Text(tx, y, l, 13.5f, 0x464E5A, kReg, kLeft, w);
+        y += 18;
+    }
+    y += 8;
+    if (!ch.phone_url.empty()) {
+        c.Text(tx, y, "Or type:", 12.5f, 0x6E7682, kReg, kLeft);
+        y += 18;
+        c.RRect(tx, y - 11, x1 - 12, y + 11, 5, 0xECEFF4);
+        c.Text(tx + 8, y, ch.phone_url, 13, 0x141820, kSemi, kLeft, x1 - 12 - tx - 16);
+        y += 28;
+    }
+    if (!ch.phone_note.empty()) {
+        if (ch.phone_ok) c.Circle(tx + 5, y, 5, 0x3DDC84);
+        c.Text(tx + (ch.phone_ok ? 16 : 0), y, ch.phone_note, 13, 0x464E5A, kReg, kLeft, x1 - tx - 30);
+    }
+}
+
+// the chat card in r (pixels)
+void DrawChatCard(Surface& s, const Chat& ch, RECT r) {
+    GdipStart();
+    GdiFlush();
+    gp::Bitmap bmp(s.w, s.h, s.w * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE*>(s.px));
+    gp::Graphics g(&bmp);
+    g.SetSmoothingMode(gp::SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(gp::TextRenderingHintAntiAliasGridFit);
+    g.SetPixelOffsetMode(gp::PixelOffsetModeHalf);
+    float k = float(r.right - r.left) / 624.f;
+    Pen2 c{g, float(r.left), float(r.top), k};
+    float H = float(r.bottom - r.top) / k;  // the card's height in its units
+    c.RRect(0, 0, 624, H, 16, 0xF4F6FA);
+    float top = 64;
+    if (!ch.seats.empty()) {  // the players: P1..P4 cards, then the status line
+        const float cw = 143, gap = 8, cx0 = 312 - (4 * cw + 3 * gap) / 2;
+        int n = ch.no_open ? int(ch.seats.size()) : 4;
+        for (int i = 0; i < n && i < 4; i++) {
+            const ChatSeat* t = i < int(ch.seats.size()) ? &ch.seats[size_t(i)] : nullptr;
+            bool open = !t || t->name.empty();
+            float a = cx0 + i * (cw + gap), b = a + cw;
+            c.RRect(a, 8, b, 44, 8, open ? 0xE8EBF0 : 0xFFFFFF);
+            bool you = t && t->you && !open;
+            c.RRectLine(a, 8, b, 44, 8, you ? 2.f : 1.f, you ? 0xFFC428 : 0xD0D5DD);
+            c.RRect(a + 6, 14, a + 34, 38, 6, open ? 0xA0A6B0 : t->color);
+            c.Text(a + 20, 26, "P" + std::to_string(i + 1), 13, 0xFFFFFF, kBold, kCenter);
+            c.Text(a + 42, 19, open ? "Open" : t->name, 15, open ? 0x8A929E : 0x141820, open ? kReg : kBold, kLeft, cw - 48);
+            c.Text(a + 42, 35, open ? "waiting..." : t->sub, 12, 0x6E7682, kReg, kLeft, cw - 48);
+        }
+        c.Text(312, 58, ch.status, 14, 0x6E7682, kReg, kCenter, ch.phone ? 400 : 584);
+        c.Line(10, 72, 614, 72, 1.2f, 0xD6DBE3);
+        top = 78;
+        if (ch.phone) PhoneChip(c, ch, 58);
+    } else {
+        c.Text(312, 20, ch.title, 21, 0x141820, kBold, kCenter, 584);
+        c.Text(312, 42, ch.status, 14, 0x6E7682, kReg, kCenter, 584);
+        c.Line(10, 58, 614, 58, 1.2f, 0xD6DBE3);
+        if (ch.phone) PhoneChip(c, ch, 31);
+    }
+    float bottom = H - 54, iy = H - 26;
+    if (ch.phone == 2) {
+        PhoneCard(c, ch, top, bottom);
+    } else if (ch.dial) {  // the dial on the left, the chat beside it
+        float dy = (H - 340) / 2 + (top - 78) / 2;
+        Dial(c, ch, dy, H - 63);
+        c.Line(344, top + 4, 344, bottom - 4, 1.2f, 0xD6DBE3);
+        Lines(c, ch, 362, 606, bottom, top, 14.5f, 196);
+    } else {
+        Lines(c, ch, 18, 606, bottom, top, 17, 360);
+    }
+    // the input: a pill (gold edge when it has the cursor) and the round send button
+    c.RRect(18, iy - 18, 560, iy + 18, 18, 0xFFFFFF);
+    c.RRectLine(18, iy - 18, 560, iy + 18, 18, ch.input_sel ? 2.4f : 1.2f, ch.input_sel ? 0xFFC428 : 0xC8CED8);
+    if (!ch.input.empty()) {
+        c.Text(36, iy, ch.input + (ch.typing ? "_" : ""), 18, 0x141820, kReg, kLeft, 560 - 36 - 18);
+    } else {
+        c.Text(36, iy, ch.typing ? "_" : "Type a message", 18, ch.typing ? 0x141820 : 0x9AA2AE, kReg, kLeft);
+    }
+    c.Circle(588, iy, 18, 0x0A84FF);
+    c.Tri(582, iy - 9, 597, iy, 582, iy + 9, 0xFFFFFF);
+}
+
+}  // namespace
+
+void DrawToast(Surface& s, int w, int h, const std::string& name, const std::string& text, bool alert, RECT* drawn) {
+    GdipStart();
+    GdiFlush();
+    gp::Bitmap bmp(s.w, s.h, s.w * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE*>(s.px));
+    gp::Graphics g(&bmp);
+    g.SetSmoothingMode(gp::SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(gp::TextRenderingHintAntiAliasGridFit);
+    float k = std::max(0.6f, std::min(float(h) / 720.f, float(w) / 1100.f));
+    const float TW = 460, TH = 96;
+    float ox = (w - TW * k) / 2, oy = 18 * k;
+    Pen2 c{g, ox, oy, k};
+    {
+        gp::GraphicsPath p;
+        c.RRectPath(p, 2, 2, TW - 2, TH - 2, 18);
+        gp::LinearGradientBrush b(gp::PointF(0, c.Y(2)), gp::PointF(0, c.Y(TH - 2)), Col(alert ? 0x6E1218 : 0x16305C, 238),
+                                  Col(alert ? 0x34080C : 0x0A1834, 238));
+        g.FillPath(&b, &p);
+        gp::Pen pen(Col(0xFFC428), 2 * k);
+        g.DrawPath(&pen, &p);
+    }
+    c.Circle(40, TH / 2, 22, alert ? 0xD62026 : 0x0A84FF);
+    if (alert) {
+        c.Text(40, TH / 2, "!", 26, 0xFFFFFF, kBold, kCenter);
+    } else {
+        c.RRect(28, TH / 2 - 11, 52, TH / 2 + 6, 6, 0xFFFFFF);  // a speech bubble
+        c.Tri(32, TH / 2 + 4, 32, TH / 2 + 12, 40, TH / 2 + 4, 0xFFFFFF);
+    }
+    c.Text(76, 24, name, 17, 0xFFC428, kBold, kLeft, TW - 96);
+    float widest;
+    std::vector<std::string> ln = Wrap(c, text, 17, kReg, TW - 96, 2, &widest);
+    for (size_t i = 0; i < ln.size(); i++) c.Text(76, 50.f + i * 22, ln[i], 17, 0xFFFFFF, kReg, kLeft);
+    if (drawn) *drawn = {LONG(ox), LONG(oy), LONG(ox + TW * k) + 1, LONG(oy + TH * k) + 1};
+}
+
 SIZE PanelSize(const Panel& p, int u) {
     Layout l = Measure(p, u);
     return {l.strip_w + l.body_w + l.pad * 2, l.header + p.slots * u + l.buttons + l.footer + l.pad};
@@ -421,8 +859,12 @@ void DrawPanel(Surface& s, Panel& p, int x, int y, int u) {
     DeleteObject(fb);
     Fill(s, {bx, ty + th, br, ty + th + 1}, RGB(58, 78, 122));
 
-    // the rows
+    // the rows (the chat in their place)
     int y0 = y + l.header;
+    if (p.chat) {
+        RECT cr{bx, y0, br, y0 + p.slots * u - u / 6};
+        DrawChatCard(s, *p.chat, cr);
+    }
     HFONT fr = Body(u * 54 / 100);
     HFONT fv = BodyBold(u * 54 / 100);
     for (Row& row : p.rows) {

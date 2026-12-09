@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <chrono>
 #include <atomic>
 #include <condition_variable>
@@ -43,9 +44,14 @@
 #include "core/log.h"
 #include "gpu/backend.h"
 #include "hunter_ui.h"
+#include "phone_chat.h"
 
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
+
+namespace testpad {
+void Pad(int port, input::Pad& p);  // src/common/test_pad.cpp
+}  // namespace testpad
 
 namespace overlay {
 
@@ -70,7 +76,7 @@ struct Entry {
 constexpr int kOnline = 2, kTabs = 3;
 enum : int {
     kORole = 200, kOName, kOPlayers, kOAddr, kOPort, kOMine, kOFirewall, kOSearch, kOOpen, kOMessage, kOStart,
-    kOLeaveLobby, kOBack, kOLeaveGame, kOSeat = 220, kOLine = 230
+    kOLeaveLobby, kOBack, kOLeaveGame, kOPhone, kOSeat = 220, kOLine = 230
 };
 std::vector<Entry> OnlineRows();
 std::vector<Entry> PageRows(int page) {
@@ -411,22 +417,37 @@ std::string DefaultName() {
     return u && *u ? u : "Player";
 }
 
+// the chat page's state (the pad's letter dial, the phone's QR card): see MakeChat
+bool g_dial = false, g_dial_fresh = false, g_dial_caps = false, g_dial_lt = false, g_dial_flick = false;
+int g_dial_slice = -1;
+unsigned g_dial_prev = 0;
+DWORD g_dial_rep = 0;
+bool g_from_pad = false;     // the key being handled came from a pad
+bool g_phone_card = false;
+unsigned char g_qr[41 * 41];
+int g_qr_n = 0;
+std::string g_qr_for;
+bool g_phone_env = false;
+void DialOpen();
+void PhoneToggle();
+
 std::vector<Entry> OnlineRows() {
     std::vector<Entry> r;
     lobby::State st = lobby::GetState();
     if (netplay::Active() || st != lobby::kOff) {
-        for (int i = 0; i < 4; i++) r.push_back({kOSeat + i, i});
-        for (int i = 0; i < 3; i++) r.push_back({kOLine + i, 4 + i});
+        // the chat: the message box, then the buttons under the panel (slot -1)
+        if (st == lobby::kClosed && !netplay::Active()) {
+            r.push_back({kOBack, -1});
+            return r;
+        }
+        r.push_back({kOMessage, 0});
         if (netplay::Active()) {
-            r.push_back({kOMessage, 7});
-            r.push_back({kClose, 8});
-            r.push_back({kOLeaveGame, 9});
-        } else if (st == lobby::kClosed) {
-            r.push_back({kOBack, 9});
+            r.push_back({kOPhone, -1});
+            r.push_back({kOLeaveGame, -1});
         } else {
-            r.push_back({kOMessage, 7});
-            if (lobby::IsHost()) r.push_back({kOStart, 8});
-            r.push_back({kOLeaveLobby, 9});
+            if (lobby::IsHost()) r.push_back({kOStart, -1});
+            r.push_back({kOPhone, -1});
+            r.push_back({kOLeaveLobby, -1});
         }
         return r;
     }
@@ -452,6 +473,8 @@ std::vector<Entry> OnlineRows() {
     r.push_back({kQuit, 9});
     return r;
 }
+
+bool ChatMode() { return g_page == kOnline && (netplay::Active() || lobby::GetState() != lobby::kOff); }
 
 // rows only shown: the cursor skips them
 bool Shown(int item) {
@@ -496,14 +519,15 @@ void OnlineRow(int item, hui::Row& r) {
         return;
     case kOMessage: r.label = "Message"; text(kOMessage, "", "Enter to type"); return;
     case kOStart:
-        r.label = "START GAME";
+        r.label = lobby::Starting() ? "STARTING ..." : "START GAME";
         r.value = lobby::Starting() ? "Starting ..." : "With everyone in the lobby";
         return;
-    case kOLeaveLobby: r.label = lobby::IsHost() ? "Close lobby" : "Leave lobby"; r.value = "Enter"; return;
-    case kOBack: r.label = "Back"; r.value = "Enter"; return;
+    case kOLeaveLobby: r.label = lobby::IsHost() ? "CLOSE LOBBY" : "LEAVE LOBBY"; r.value = "Enter"; return;
+    case kOBack: r.label = "BACK"; r.value = "Enter"; return;
+    case kOPhone: r.label = g_phone_card ? "HIDE PHONE" : "PHONE"; return;
     case kOLeaveGame:
-        r.label = "Leave online game";
-        r.value = g_leave_armed ? "Press again to leave" : "Restarts the game offline";
+        r.label = g_leave_armed ? "PRESS AGAIN" : "LEAVE ONLINE";
+        r.value = "Restarts the game offline";
         return;
     }
     if (item >= kOSeat && item < kOSeat + 4) {
@@ -559,6 +583,7 @@ const char* Charset(int item) {
 size_t MaxLen(int item) { return item == kOName ? 24 : item == kOAddr ? 63 : item == kOPort ? 5 : 60; }
 
 void CommitEdit() {
+    g_dial = false;
     app::Settings& s = app::Get();
     std::string t = g_edit_text;
     while (!t.empty() && t.back() == ' ') t.pop_back();
@@ -591,7 +616,10 @@ bool EditKey(WPARAM w) {
     size_t n = std::strlen(cs);
     switch (w) {
     case VK_RETURN: CommitEdit(); return true;
-    case VK_ESCAPE: g_edit = 0; return true;
+    case VK_ESCAPE:
+        g_edit = 0;
+        g_dial = false;
+        return true;
     case VK_BACK:
     case VK_LEFT:
         if (!g_edit_text.empty()) g_edit_text.pop_back();
@@ -638,7 +666,13 @@ void OnlineAct(int item, int dir) {
         if (!dir) StartEdit(kOAddr, s.online_address);
         break;
     case kOMessage:
-        if (!dir) StartEdit(kOMessage, "");
+        if (!dir) {
+            StartEdit(kOMessage, "");
+            if (g_from_pad) DialOpen();
+        }
+        break;
+    case kOPhone:
+        if (!dir) PhoneToggle();
         break;
     case kOFirewall:
         if (!dir && g_fw != kFwAllowed && g_fw != kFwOff && g_fw != kFwFixing && g_fw != kFwChecking) FwFix();
@@ -654,7 +688,7 @@ void OnlineAct(int item, int dir) {
         if (!dir) {
             if (lobby::Open(s.online_role == 0, s.online_address, int(s.online_port), s.online_name, int(s.online_players))) {
                 g_online_note.clear();
-                g_sel = 7;  // Message
+                g_sel = 0;  // the message box
             } else {
                 g_online_note = lobby::Status();
             }
@@ -668,6 +702,7 @@ void OnlineAct(int item, int dir) {
         if (!dir) {
             lobby::Close(true);
             g_sel = 0;
+            g_phone_card = false;
         }
         break;
     case kOLeaveGame:
@@ -681,11 +716,18 @@ void OnlineAct(int item, int dir) {
 }
 
 std::string OnlineHint() {
+    if (g_edit == kOMessage) {
+        if (g_dial) return "Point the left stick at the letters, then press the button under the one you want. "
+                           "START sends, BACK puts the letters away.";
+        return "Type your message: Enter sends it, Esc stops.";
+    }
     if (g_edit) return "Type, then Enter to keep it (Esc drops it). On a pad: Up/Down change the letter, Right adds one, "
                        "Left takes one back, A keeps it.";
     if (netplay::Active() || lobby::GetState() != lobby::kOff) {
-        std::string st = lobby::Status();
-        return g_online_note.empty() ? st : g_online_note + "  -  " + st;
+        if (!g_online_note.empty()) return g_online_note;
+        if (lobby::GetState() == lobby::kClosed && !netplay::Active()) return lobby::Status();
+        return "Enter (or A) on the message box to write; a pad types with the letter wheel. PHONE (or Y) shows a code "
+               "for chatting on your phone.";
     }
     if (!g_online_note.empty()) return g_online_note;
     if (g_fw == kFwBlocked) return "Windows Firewall blocks the game: choose it and press Enter (Windows asks once).";
@@ -693,6 +735,240 @@ std::string OnlineHint() {
                                     "network or Tailscale; or type its address."
                                   : "Up to 4 players on up to 4 PCs. Give your friends your address; they need the same "
                                     "port and version of the game.";
+}
+
+// --- the chat page (hui::Chat): the bubbles, the pad's letter dial, the phone --------------------------------------
+// Typing with a pad (A on the message box): the left stick (or the d-pad) points at one of 8 slices of 4 letters
+// (hui::kDial); the face buttons type the letter drawn where they sit. LB deletes (held: again and again), RB adds a
+// space, LT switches capitals, Start sends, Back puts the dial away. Up to 3 words that start with what is being typed
+// show above the message box; a flick of the right stick left, up or right takes one. Y shows the phone's QR code.
+
+
+const char* const kWords[] = {  // the more common first
+    "the", "you", "good", "game", "nice", "ready", "help", "here", "wait", "what", "that", "this", "with", "was",
+    "are", "have", "how", "hey", "hello", "haha", "lol", "yes", "yeah", "no", "not", "now", "next", "going", "gonna",
+    "great", "behind", "boss", "left", "right", "up", "down", "door", "key", "health", "heal", "edge", "ammo",
+    "shoot", "run", "stay", "come", "follow", "back", "brb", "bye", "later", "luck", "well", "win", "dead", "died",
+    "revive", "zombie", "zombies", "hunter", "level", "save", "start", "again", "more", "one", "close", "almost",
+    "fast", "fun", "funny", "really", "okay", "ok", "let's", "time", "today", "tonight", "friend", "everyone",
+    "after", "before", "just", "want", "will", "would", "could", "should", "think", "know", "need", "can", "can't",
+    "don't", "it's", "i'm", "that's", "your", "you're", "we", "our", "my", "me", "and", "but", "for", "from", "of",
+    "to", "in", "is", "it", "be", "so", "too", "very", "why", "when", "where", "who", "all", "any", "some", "sure",
+    "cool", "awesome", "thanks", "sorry", "gg", "good game", "watch out", "over here", "go go go"};
+
+std::vector<std::string> Words() {
+    static const char* const kFirst[] = {"hi", "gg", "ready"};
+    static const char* const kNext[] = {"you", "the", "here"};
+    std::vector<std::string> out;
+    size_t sp = g_edit_text.rfind(' ');
+    std::string w = sp == std::string::npos ? g_edit_text : g_edit_text.substr(sp + 1);
+    if (w.empty()) {
+        for (int i = 0; i < 3; i++) out.push_back(g_edit_text.empty() ? kFirst[i] : kNext[i]);
+        return out;
+    }
+    for (const char* cand : kWords) {
+        if (out.size() >= 3) break;
+        size_t n = std::strlen(cand);
+        if (n <= w.size()) continue;
+        bool ok = true;
+        for (size_t k = 0; k < w.size() && ok; k++) ok = std::tolower(static_cast<unsigned char>(w[k])) == cand[k];
+        if (ok && std::find(out.begin(), out.end(), cand) == out.end()) out.push_back(cand);
+    }
+    return out;
+}
+
+// the word being typed becomes suggestion i, then a space
+void WordTake(int i) {
+    std::vector<std::string> ws = Words();
+    if (i < 0 || i >= int(ws.size())) return;
+    size_t sp = g_edit_text.rfind(' ');
+    size_t at = sp == std::string::npos ? 0 : sp + 1;
+    bool cap = (at < g_edit_text.size() && std::isupper(static_cast<unsigned char>(g_edit_text[at]))) ||
+               (at >= g_edit_text.size() && g_dial_caps);
+    std::string t = ws[size_t(i)];
+    if (cap) t[0] = char(std::toupper(static_cast<unsigned char>(t[0])));
+    g_edit_text = (g_edit_text.substr(0, at) + t + " ").substr(0, 60);
+}
+
+void ChatPut(char ch) {
+    if (g_edit_text.size() < 60) g_edit_text += ch;
+}
+
+void DialOpen() {
+    g_dial = true;
+    g_dial_fresh = true;
+    g_dial_slice = -1;
+}
+
+void PhoneToggle() {
+    g_phone_card = !g_phone_card;
+    if (g_phone_card && phone::State() <= 0) {
+        int port = int(app::Get().online_port) + 1;
+        phone::Start(port, "", 0);
+        LOGR("online: phone chat: starting on TCP %d", port);
+    }
+}
+
+// the pad while the dial is up (as NHL Hitz Pro's om_pad); true when something changed
+bool DialPad(const input::Pad& pad) {
+    unsigned b = pad.connected ? pad.buttons & 0x3F : 0;
+    if (pad.connected) {
+        if (pad.analog[0]) b |= 0x1000;
+        if (pad.analog[1]) b |= 0x2000;
+        if (pad.analog[2]) b |= 0x4000;
+        if (pad.analog[3]) b |= 0x8000;
+        if (pad.analog[5]) b |= 0x0100;  // LB (white)
+        if (pad.analog[4]) b |= 0x0200;  // RB (black)
+    }
+    int lt = pad.connected ? pad.analog[6] : 0;
+    DWORD now = GetTickCount();
+    if (g_dial_fresh) {  // what is held as it opens (the A that opened it) is not a press
+        g_dial_fresh = false;
+        g_dial_prev = b;
+        g_dial_lt = lt > 60;
+        g_dial_flick = true;
+        return true;
+    }
+    unsigned press = b & ~g_dial_prev;
+    g_dial_prev = b;
+    bool r = false;
+    int slice = -1;
+    double lx = pad.lx, ly = pad.ly, rx = pad.rx, ry = pad.ry;
+    if (lx * lx + ly * ly > 18000.0 * 18000.0) {
+        double a = std::atan2(lx, ly) * 57.29577951308232;  // clockwise from the top
+        if (a < 0) a += 360;
+        slice = int((a + 22.5) / 45) % 8;
+    } else if (b & 0xF) {
+        bool u = b & 1, d = b & 2, l = b & 4, ri = b & 8;
+        slice = u ? (ri ? 1 : l ? 7 : 0) : d ? (ri ? 3 : l ? 5 : 4) : ri ? 2 : 6;
+    }
+    if (slice != g_dial_slice) {
+        g_dial_slice = slice;
+        r = true;
+    }
+    if ((press & 0xF000) && slice >= 0) {
+        int k = press & 0x1000 ? 0 : press & 0x2000 ? 1 : press & 0x4000 ? 2 : 3;
+        char ch = hui::kDial[slice][k];
+        if (g_dial_caps && ch >= 'a' && ch <= 'z') ch = char(ch - 32);
+        ChatPut(ch);
+        r = true;
+    }
+    if (press & 0x0100) {
+        if (!g_edit_text.empty()) g_edit_text.pop_back();
+        g_dial_rep = now + 400;
+        r = true;
+    } else if ((b & 0x0100) && int32_t(now - g_dial_rep) >= 0) {
+        if (!g_edit_text.empty()) g_edit_text.pop_back();
+        g_dial_rep = now + 70;
+        r = true;
+    }
+    if (press & 0x0200) {
+        ChatPut(' ');
+        r = true;
+    }
+    if (!g_dial_lt && lt > 160) {
+        g_dial_lt = true;
+        g_dial_caps = !g_dial_caps;
+        r = true;
+    } else if (g_dial_lt && lt < 60) {
+        g_dial_lt = false;
+    }
+    double rm = std::sqrt(rx * rx + ry * ry);
+    if (!g_dial_flick && rm > 24000) {
+        g_dial_flick = true;
+        if (ry > std::fabs(rx)) WordTake(1);
+        else if (rx < -16000 && ry > -std::fabs(rx)) WordTake(0);
+        else if (rx > 16000 && ry > -rx) WordTake(2);
+        r = true;
+    } else if (g_dial_flick && rm < 9000) {
+        g_dial_flick = false;
+    }
+    if (press & 0x0010) {  // Start: send, the dial stays for the next one
+        CommitEdit();
+        StartEdit(kOMessage, "");
+        g_dial = true;
+        r = true;
+    }
+    if (press & 0x0020) {  // Back: the dial goes away
+        g_dial = false;
+        if (g_edit_text.empty()) g_edit = 0;
+        r = true;
+    }
+    return r;
+}
+
+constexpr uint32_t kSeatCol[4] = {0x1F5FBF, 0xC8282E, 0x2A9244, 0xD9801A};
+
+// the chat page's picture of the lobby or the online game
+hui::Chat MakeChat(bool message_sel) {
+    hui::Chat ch;
+    std::vector<lobby::Seat> pcs = lobby::Seats();
+    std::vector<std::pair<std::string, uint32_t>> colors;  // a PC's name and its first card's colour
+    if (netplay::Active()) {
+        netplay::Info ni = netplay::GetInfo();
+        for (size_t i = 0; i < ni.players.size() && i < 4; i++) {
+            const auto& pl = ni.players[i];
+            ch.seats.push_back({pl.name, pl.here ? "you" : pl.gone ? "left" : std::to_string(pl.rtt) + " ms",
+                                kSeatCol[i], pl.here});
+            colors.push_back({pl.name, kSeatCol[i]});
+        }
+        ch.no_open = true;
+    } else {
+        int seat = 0;
+        for (size_t k = 0; k < pcs.size(); k++) {
+            colors.push_back({pcs[k].name, kSeatCol[seat & 3]});
+            for (int j = 0; j < pcs[k].players && seat < 4; j++, seat++) {
+                std::string name = j ? pcs[k].name.substr(0, 28) + " " + std::to_string(j + 1) : pcs[k].name;
+                std::string sub = k == 0 ? (pcs[k].you ? "host - you" : "host") : pcs[k].you ? "you" : std::to_string(pcs[k].rtt) + " ms";
+                ch.seats.push_back({name, sub, kSeatCol[seat], pcs[k].you});
+            }
+        }
+        if (ch.seats.empty()) ch.title = lobby::IsHost() ? "Your lobby" : "Lobby";
+    }
+    std::string st = lobby::Status();
+    ch.status = g_online_note.empty() ? st : g_online_note + "  -  " + st;
+    int others = 0;
+    for (const auto& c : ch.seats)
+        if (!c.you) others++;
+    unsigned total = lobby::Total();
+    for (unsigned i = total > 32 ? total - 32 : 0; i < total; i++) {
+        lobby::Line l;
+        if (!lobby::LineAt(i, l)) continue;
+        hui::ChatLine cl;
+        cl.who = l.who;
+        cl.text = l.text;
+        if (l.who == 0 && others > 1) {
+            cl.name = l.name;
+            for (const auto& c : colors)
+                if (l.name.rfind(c.first, 0) == 0) cl.color = c.second;
+        }
+        ch.lines.push_back(cl);
+    }
+    ch.typing = g_edit == kOMessage;
+    ch.input = ch.typing ? g_edit_text : "";
+    ch.input_sel = message_sel;
+    ch.dial = g_dial && g_edit == kOMessage;
+    ch.dial_slice = g_dial_slice;
+    ch.dial_caps = g_dial_caps;
+    if (ch.dial) ch.words = Words();
+    ch.phone = g_phone_card ? 2 : 1;
+    int ps = phone::State();
+    if (ps == 2) {
+        std::string url = phone::Url();
+        if (url != g_qr_for) {
+            g_qr_for = url;
+            g_qr_n = phone::Qr(url.c_str(), g_qr, int(sizeof(g_qr)));
+        }
+        ch.qr = g_qr;
+        ch.qr_n = g_qr_n;
+        ch.phone_url = url;
+        int n = phone::Count();
+        ch.phone_note = n ? std::to_string(n) + (n > 1 ? " phones connected" : " phone connected") : "No phone yet";
+        ch.phone_ok = n > 0;
+    } else {
+        ch.phone_note = ps == 1 ? "Starting ..." : phone::Url();
+    }
+    return ch;
 }
 
 // the dialog over the game while it waits (connecting, the saves, a player)
@@ -720,30 +996,29 @@ void DrawNetDialog(const std::string& title, const std::string& msg, int done, i
     c.End(true);
 }
 
-// a line at the top of the screen: a chat message, the game out of sync
+// the pop-up at the top of the screen: a chat message, the game out of sync
 void DrawToast(const std::string& who, const std::string& text, bool alert) {
     Canvas c;
     if (!c.Begin(false)) return;
-    int h = std::max(c.ch * 6 / 100, 24), w = std::min(c.cw * 7 / 10, h * 16);
-    RECT r{(c.cw - w) / 2, h / 3, (c.cw + w) / 2, h / 3 + h};
-    c.Box(r, alert ? RGB(120, 14, 20) : RGB(16, 26, 54));
-    RECT edge{r.left, r.top, r.left + std::max(4, h / 10), r.bottom};
-    c.Box(edge, alert ? RGB(255, 178, 92) : RGB(214, 32, 38));
-    HFONT fb = CreateFontA(h * 50 / 100, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
-                           "Bahnschrift SemiCondensed");
-    HGDIOBJ old = SelectObject(c.mdc, fb);
-    SetBkMode(c.mdc, TRANSPARENT);
-    RECT tr{r.left + h / 2, r.top, r.right - h / 3, r.bottom};
-    std::string line = who.empty() ? text : who + ":   " + text;
-    SetTextColor(c.mdc, alert ? RGB(255, 236, 220) : RGB(236, 240, 248));
-    DrawTextA(c.mdc, line.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-    SelectObject(c.mdc, old);
-    DeleteObject(fb);
-    c.Opaque(r.left, r.top, r.right, r.bottom);
+    hui::Surface s = Surf(c);
+    hui::DrawToast(s, c.cw, c.ch, who.empty() ? "Online game" : who, text, alert, nullptr);
     c.End(true);
 }
 
 void NetTick() {
+    if (!g_phone_env) {
+        g_phone_env = true;
+        // HR_PHONE=<port>:<code>: the lobby had the phone chat on; the online game takes it over (the same link)
+        if (const char* v = std::getenv("HR_PHONE"); v && netplay::Active()) {
+            const char* k = std::strchr(v, ':');
+            if (std::atoi(v) > 0 && k) phone::Start(std::atoi(v), k + 1, 10000);
+        }
+    }
+    if (phone::State() == 2 && lobby::GetState() == lobby::kGo) {
+        std::string v = std::to_string(phone::Port()) + ":" + phone::Key();
+        SetEnvironmentVariableA("HR_PHONE", v.c_str());
+        _putenv_s("HR_PHONE", v.c_str());
+    }
     lobby::Poll();  // after START GAME: restarts into the online game
     if (g_searching) {
         std::string addr, msg;
@@ -764,7 +1039,7 @@ void NetTick() {
         g_toast_until = GetTickCount() + 6000;
     }
     if (g_active) {
-        if (g_settings && g_page == kOnline && (lobby::Rev() != g_drawn_rev || GetTickCount() - g_drawn_t > 500))
+        if (g_settings && g_page == kOnline && !g_dial && (lobby::Rev() != g_drawn_rev || GetTickCount() - g_drawn_t > 500))
             DrawSettings();
         return;
     }
@@ -810,7 +1085,7 @@ void NetTick() {
         if (key != g_net_drawn) DrawNetDialog(title, msg, done, total);
     } else if (i.active && i.desync) {
         key = std::string("desync") + b;
-        if (key != g_net_drawn) DrawToast("", "OUT OF SYNC: the games parted ways. Leave the online game and start again.", true);
+        if (key != g_net_drawn) DrawToast("OUT OF SYNC", "The games parted ways. Leave the online game and start again.", true);
     } else if (GetTickCount() < g_toast_until) {
         key = g_toast.name + g_toast.text + b;
         if (key != g_net_drawn) DrawToast(g_toast.name, g_toast.text, false);
@@ -857,6 +1132,22 @@ void DrawSettings() {
             r.disabled = Disabled(item);
         }
         p.rows.push_back(r);
+    }
+    hui::Chat chat;
+    if (ChatMode()) {
+        p.rows.clear();
+        for (int i = 0; i < int(rows.size()); i++) {
+            if (rows[i].slot >= 0) continue;
+            hui::Row r;
+            OnlineRow(rows[i].item, r);
+            hui::Button b;
+            b.label = r.label;
+            b.focused = i == g_sel;
+            b.primary = rows[i].item == kOStart || (b.focused && rows[i].item != kOLeaveGame);
+            p.buttons.push_back(b);
+        }
+        chat = MakeChat(g_sel >= 0 && g_sel < int(rows.size()) && rows[g_sel].item == kOMessage);
+        p.chat = &chat;
     }
     if (g_page == kOnline) {
         p.hint = OnlineHint();
@@ -1017,6 +1308,13 @@ void Change(int row, int dir) {
         return;
     }
     int i = ItemAt(row);
+    if (ChatMode() && dir && PageRows(g_page)[row].slot < 0) {  // the buttons: Left/Right move along them
+        int n = Rows(), to = row + dir;
+        if (to >= 0 && to < n && PageRows(g_page)[to].slot < 0) g_sel = to;
+        g_leave_armed = false;
+        DrawSettings();
+        return;
+    }
     if (i >= kORole) {
         g_armed = false;
         OnlineAct(i, dir);
@@ -1045,6 +1343,16 @@ void SettingsKey(WPARAM w, bool repeat) {
     }
     if (w == VK_ESCAPE || w == VK_F1) {
         if (!repeat) Close();
+    } else if ((w == VK_UP || w == VK_DOWN) && ChatMode()) {
+        // the chat: the tabs, the message box, the buttons
+        auto rows = PageRows(g_page);
+        int first_button = 0;
+        while (first_button < int(rows.size()) && rows[first_button].slot >= 0) first_button++;
+        bool on_button = g_sel >= 0 && g_sel < int(rows.size()) && rows[g_sel].slot < 0;
+        if (w == VK_DOWN) g_sel = g_sel < 0 ? 0 : on_button ? g_sel : std::min(first_button, int(rows.size()) - 1);
+        else g_sel = on_button && first_button > 0 ? 0 : -1;
+        g_leave_armed = false;
+        DrawSettings();
     } else if (w == VK_UP || w == VK_DOWN) {
         // the rows, and the tabs above the first (-1)
         int n = Rows() + 1;
@@ -1091,6 +1399,7 @@ void MenuKey(WPARAM w, bool repeat) {
 input::Pad AnyPad() {
     for (int port = 0; port < 4; port++) {
         input::Pad p = input::PollRaw(port);
+        if (port == 0) testpad::Pad(0, p);  // XBE_PAD_SCRIPT (testing) drives the menus too
         if (p.connected) return p;
     }
     return {};
@@ -1113,6 +1422,19 @@ uint16_t PadBits(const input::Pad& p) {
 
 void PadMenuPoll() {
     input::Pad p = AnyPad();
+    if (g_dial && g_edit == kOMessage && g_settings && ChatMode()) {
+        if (DialPad(p)) DrawSettings();
+        g_pad_prev = p.connected ? PadBits(p) : 0;
+        return;
+    }
+    g_dial = false;
+    static bool y_prev = false;
+    bool y = p.connected && p.analog[3];
+    if (y && !y_prev && g_settings && ChatMode() && !g_edit) {
+        PhoneToggle();
+        DrawSettings();
+    }
+    y_prev = y;
     uint16_t b = p.connected ? PadBits(p) : 0;
     DWORD now = GetTickCount();
     if (!g_pad_valid) {  // what was held when the menu opened does not count
@@ -1122,7 +1444,11 @@ void PadMenuPoll() {
     }
     uint16_t press = b & ~g_pad_prev;
     g_pad_prev = b;
-    if (press & 0x1000) MenuKey(VK_RETURN, false);
+    if (press & 0x1000) {
+        g_from_pad = true;
+        MenuKey(VK_RETURN, false);
+        g_from_pad = false;
+    }
     if (press & (0x2000 | 0x10)) MenuKey(VK_ESCAPE, false);
     if (!g_active) return;
     if (g_settings && (press & 0x400)) SetPage(g_page - 1);

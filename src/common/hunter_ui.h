@@ -79,6 +79,41 @@ struct Button {
     RECT rect{};
 };
 
+// The ONLINE tab's lobby and the online game's chat (from NHL Hitz Pro's): message bubbles on a light card, the
+// players' cards over them, the message box under them; the pad's letter dial beside them while typing with a pad;
+// the PHONE chip and its QR card. Drawn in place of the panel's rows.
+struct ChatLine {
+    int who = 2;        // 0 another player (left), 1 this PC (right), 2 the lobby / the game (a note)
+    std::string name;   // who 0: shown over the bubble when not empty
+    uint32_t color = 0; // the name's colour, 0xRRGGBB
+    std::string text;
+};
+struct ChatSeat {
+    std::string name, sub;  // name empty: an open place
+    uint32_t color = 0x1F5FBF;
+    bool you = false;
+};
+struct Chat {
+    std::vector<ChatSeat> seats;  // the cards (P1..P4); none: the title instead
+    bool no_open = false;         // only the cards given (the online game: no "Open" places)
+    std::string title, status;
+    std::vector<ChatLine> lines;  // oldest first; the newest that fit are shown
+    std::string input;            // the message being typed
+    bool input_sel = false;       // the message box has the cursor
+    bool typing = false;          // a caret after the text
+    bool dial = false;            // the pad's letter dial is up
+    int dial_slice = -1;          // the slice the left stick points at, 0..7 clockwise from the top
+    bool dial_caps = false;
+    std::vector<std::string> words;  // up to 3: the right stick left / up / right takes one
+    int phone = 0;                // the PHONE chip: 0 none, 1 shown, 2 shown with the QR card over the chat
+    const unsigned char* qr = nullptr;  // qr_n * qr_n modules, 1 dark
+    int qr_n = 0;
+    std::string phone_url, phone_note;
+    bool phone_ok = false;        // the note is good news: a green dot
+};
+// the dial's 8 slices, clockwise from the top: in each, the letters of the A, B, X and Y buttons
+extern const char* const kDial[8];
+
 struct Panel {
     std::string title = "SETTINGS";
     int tab = 0;
@@ -90,6 +125,7 @@ struct Panel {
     std::string hint;
     bool hint_alert = false;     // in the accent colour (unsaved changes, a question)
     std::vector<Button> buttons; // config.exe: PLAY, SAVE, ...
+    const Chat* chat = nullptr;  // set: the chat in place of the rows
     bool strip = true;           // Kaylie and the logo at the left
     std::vector<std::string> tabs;  // the tabs' names; empty: kPageName
     RECT rect{};                 // drawn here
@@ -108,6 +144,9 @@ struct Dialog {
 
 SIZE DialogSize(int u);
 void DrawDialog(Surface& s, Dialog& d, int x, int y, int u);
+
+// the chat pop-up over the game: the sender and the message on a card at the top of a w x h screen
+void DrawToast(Surface& s, int w, int h, const std::string& name, const std::string& text, bool alert, RECT* drawn);
 
 // the pixels in r made opaque (GDI leaves alpha 0), for a layered window
 void Opaque(Surface& s, const RECT& r);
