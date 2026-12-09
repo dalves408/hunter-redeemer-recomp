@@ -59,7 +59,8 @@ void Count(const char* what) {
 
 // left and right of the camera at cam, spread by the renderer's factor about their middle (app::g_camera_wide)
 void Widen(uint8_t* base, uint32_t cam) {
-    float k = app::g_camera_wide;  // gameplay, or the menus reaching the screen's edges; 1 for anything else
+    float k = app::g_camera_wide_frame;  // deterministic runs (online play): as of a frame every PC has drawn
+    if (k <= 0) k = app::g_camera_wide;  // gameplay, or the menus reaching the screen's edges; 1 for anything else
     if (k <= 1.001f) return;
     float& left = *reinterpret_cast<float*>(base + cam + 0x3C);
     float& right = *reinterpret_cast<float*>(base + cam + 0x44);

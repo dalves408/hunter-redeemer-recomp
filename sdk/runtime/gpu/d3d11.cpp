@@ -3699,6 +3699,11 @@ void D3D11Backend::DrawFrame(Target* t) {
     float k = app::Widescreen() ? 1.0f : app::WideFactor();
     menu_wide_ = menu && k > 1.001f ? std::clamp(4.0f / 3.0f * k / (640.0f / 384.0f), 1.0f, 3.0f) : 1.0f;
     app::g_camera_wide = last_gameplay_ ? k : menu_wide_;
+    {
+        uint32_t i = app::g_frames_drawn.load();
+        app::g_wide_drawn[i & 7] = app::g_camera_wide;
+        app::g_frames_drawn.store(i + 1);
+    }
     // widescreen: a movie or still is measured for black borders (BlitFrame zooms to its picture)
     bool picture = app::WideFactor() > 1.001f && !app::Widescreen() && app::g_movie > 0 &&
                    app::g_movie_framing == int(app::MovieFraming::Measured);

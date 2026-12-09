@@ -701,6 +701,16 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
     }
     Walk(Dev(kDevPush));  // reports asked for at the end of the frame
     if (g_backend) g_backend->Present(SurfaceOf(g_buffers[1]));
+    if (kernel::sched::On()) {
+        // the camera widening for the next frame: the frame before this one's, drawn by now on every PC
+        uint32_t n = g_presents;
+        float k = 1.0f;
+        if (n >= 2 && g_backend) {
+            while (app::g_frames_drawn.load() < n - 1) std::this_thread::yield();
+            k = app::g_wide_drawn[(n - 2) & 7];
+        }
+        app::g_camera_wide_frame = k;
+    }
     if (!kernel::sched::On()) app::Pace();
     // like the XDK, the surfaces stay put and their memory rotates: titles keep back buffer pointers and copy its data
     uint32_t last = g_buffers[g_buffer_count - 1], data = R32(last + 4), lk = R32(last + 8);

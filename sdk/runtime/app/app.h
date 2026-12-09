@@ -52,12 +52,22 @@ bool Widescreen();
 // widescreen on: how much wider than 4:3 the screen is (1 at 4:3, 1.333 at 16:9, up to 32:9), else 1; the game's
 // cameras widen their view by it and the frame is shown at 4:3 times it
 float WideFactor();
+// online play (netplay.cpp): the host's widescreen and factor for every PC in the game, which they change the game's
+// cameras and display flags with (-1 and 0: each PC's own)
+inline std::atomic<int> g_online_wide{-1};
+inline std::atomic<float> g_online_factor{0.0f};
 // widescreen: what is on screen, shared by the game's hooks and the renderer
 inline std::atomic<int> g_movie{0};          // > 0 while the game plays a movie (its hooks): shown 4:3, whole
 inline std::atomic<bool> g_gameplay{false};  // the renderer saw gameplay last frame
 // how much wider than the game drew them its 4:3 cameras are set up: WideFactor in gameplay, the menus' own factor on
 // the menus (so they reach the screen's edges), 1 otherwise; set by the renderer each frame, read by the game's hooks
 inline std::atomic<float> g_camera_wide{1.0f};
+// The renderer sets g_camera_wide as it draws a frame, on its own thread, so when the game's next camera reads it
+// depends on the PC's speed. Deterministic runs (online play) read g_camera_wide_frame instead: the value of the frame
+// before the last one, which is always drawn by the time Swap returns. g_wide_drawn[i & 7] holds frame i's value.
+inline float g_wide_drawn[8] = {1, 1, 1, 1, 1, 1, 1, 1};
+inline std::atomic<uint32_t> g_frames_drawn{0};
+inline std::atomic<float> g_camera_wide_frame{0.0f};  // 0: not deterministic, use g_camera_wide
 // how a movie is framed when widescreen is on, set by the game's hooks as it starts (from its file name), so it is
 // right from the first frame: measured (cut to the picture inside its black borders), whole (4:3 with bars), fill
 // (the middle 16:9 of the frame across the screen) or box (a fixed rectangle of the 640 x 480 frame)

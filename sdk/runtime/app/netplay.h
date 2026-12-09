@@ -9,7 +9,7 @@
 //   HR_NETPLAY_PLAYERS=<n>                controllers on this PC that play (1 to 3, default 1)
 //   HR_NETPLAY_DELAY=<frames>             smallest input delay (default 2)
 //   HR_NETPLAY_NAME=<name>                this PC's player name
-//   HR_NETPLAY_PEER=<address>:<port>      host: send to the guest there first, so no firewall rule is needed
+//   HR_NETPLAY_PEER=<address>:<port>,...  host: send to the guests there first, so no firewall rule is needed
 //   HR_NETPLAY_LOCALPORT=<port>           join: from this UDP port (the one the host's HR_NETPLAY_PEER names)
 // The host's players are the first ports, then each guest's in the order they joined.
 #pragma once
@@ -20,6 +20,9 @@
 namespace netplay {
 
 bool Active();
+// main, before the game boots: waits (the window's messages pumped) until every PC is in, so the host's settings
+// that change the game are everyone's from its first instruction
+void Connect();
 // the agreed controllers for frame f on the 4 ports, waiting for the other PCs as long as it takes
 void Pads(uint32_t f, input::Pad out[4]);
 // this PC's hash of the game's data after frame f

@@ -129,6 +129,7 @@ Mode Output() {
 
 bool Widescreen() {
     if (kGame.four_by_three) return false;
+    if (int w = g_online_wide.load(); w >= 0) return w != 0;
     // asked per frame and per HUD quad: the desktop mode lookup only runs when the resolution setting changes
     static std::atomic<uint64_t> key{~0ull};
     static std::atomic<bool> wide{true};
@@ -170,6 +171,7 @@ float RenderScale(uint32_t guest_height) {
 }
 
 float WideFactor() {
+    if (float f = g_online_factor.load(); f > 0) return f;
     if (!Get().widescreen) return 1.0f;
     Mode m = CachedOutput();
     if (!m.width || !m.height) return 1.0f;

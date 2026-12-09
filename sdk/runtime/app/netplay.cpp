@@ -21,6 +21,7 @@
 #include <string>
 #include <thread>
 
+#include "app/app.h"
 #include "core/log.h"
 #include "kernel/kernel.h"
 
@@ -87,8 +88,8 @@ struct State {
     char name[33] = {};
     char status[160] = {};
     std::atomic<int> wait_port{-1};
-    sockaddr_in poke{};  // host: HR_NETPLAY_PEER, sent to until the guest comes (opens this PC's firewall to it)
-    bool poking = false;
+    sockaddr_in poke[kMaxPeers]{};  // host: HR_NETPLAY_PEER, sent to until the guests come (opens the firewall)
+    int npoke = 0;
 };
 
 State* g = nullptr;
@@ -319,7 +320,10 @@ void Welcome(int pi) {
     h[12] = uint8_t(g->D);
     h[13] = uint8_t(Used());
     h[14] = uint8_t(g->pr[pi].mask);
-    SendTo(pi, h, 15);
+    h[15] = uint8_t(app::g_online_wide.load());
+    float f = app::g_online_factor.load();
+    std::memcpy(h + 16, &f, 4);
+    SendTo(pi, h, 20);
 }
 
 // the host, once every guest has come (or the wait is over): the ports, the input delay, the session
@@ -384,12 +388,13 @@ void Thread() {
     int nrtt = 0;
     uint32_t last_hello = 0, last_input = 0;
     for (;;) {
-        if (g->mode == Mode::Host && g->poking && !g->connected && Ms() - last_hello >= 100) {
+        if (g->mode == Mode::Host && g->npoke && !g->connected && Ms() - last_hello >= 100) {
             uint8_t h[12];
             last_hello = Ms();
             Header(h, Type(0));  // ignored by the guest: only opens the way for its packets
-            sendto(g->sock, reinterpret_cast<const char*>(h), 12, 0, reinterpret_cast<const sockaddr*>(&g->poke),
-                   sizeof(g->poke));
+            for (int i = 0; i < g->npoke; i++)
+                sendto(g->sock, reinterpret_cast<const char*>(h), 12, 0,
+                       reinterpret_cast<const sockaddr*>(&g->poke[i]), sizeof(g->poke[i]));
         }
         if (g->mode == Mode::Join && !g->connected && Ms() - last_hello >= 50) {
             uint8_t h[64];
@@ -500,7 +505,15 @@ void Thread() {
                 }
                 break;
             case kWelcome:
-                if (g->mode != Mode::Join || n < 15 || g->connected) break;
+                if (g->mode != Mode::Join || n < 20 || g->connected) break;
+                {
+                    float f;
+                    std::memcpy(&f, b + 16, 4);
+                    app::g_online_wide = b[15] ? 1 : 0;
+                    app::g_online_factor = f >= 1.0f && f <= 8.0f / 3.0f ? f : 1.0f;
+                    LOGR("netplay: the host's picture: %s, factor %.3f", b[15] ? "widescreen" : "4:3",
+                         app::g_online_factor.load());
+                }
                 g->session = Get32(b + 8);
                 g->D = b[12];
                 g->local = b[14];
@@ -586,20 +599,29 @@ bool Start() {
         return false;
     }
     if (g->mode == Mode::Host) {
+        // the host's picture is everyone's for the session (it changes the game's cameras), and stays put
+        app::g_online_wide = app::Widescreen() ? 1 : 0;
+        app::g_online_factor = app::WideFactor();
         for (int p = 0; p < g->players; p++) g->local |= 1u << p;
         if (const char* peer = std::getenv("HR_NETPLAY_PEER"); peer && *peer) {
-            std::string a = peer;
-            int pp = 47621;
-            if (size_t c = a.rfind(':'); c != std::string::npos) {
-                pp = std::atoi(a.c_str() + c + 1);
-                a.resize(c);
+            // address:port[,address:port...]
+            std::string list = peer;
+            size_t at = 0;
+            while (at <= list.size() && g->npoke < kMaxPeers) {
+                size_t end = list.find(',', at);
+                std::string a = list.substr(at, end == std::string::npos ? std::string::npos : end - at);
+                at = end == std::string::npos ? list.size() + 1 : end + 1;
+                int pp = 47621;
+                if (size_t c = a.rfind(':'); c != std::string::npos) {
+                    pp = std::atoi(a.c_str() + c + 1);
+                    a.resize(c);
+                }
+                sockaddr_in& sa = g->poke[g->npoke];
+                sa.sin_family = AF_INET;
+                sa.sin_port = htons(uint16_t(pp));
+                if (inet_pton(AF_INET, a.c_str(), &sa.sin_addr) == 1) g->npoke++;
             }
-            g->poke.sin_family = AF_INET;
-            g->poke.sin_port = htons(uint16_t(pp));
-            g->poking = inet_pton(AF_INET, a.c_str(), &g->poke.sin_addr) == 1;
         }
-        LOGR("netplay: hosting on UDP %d for %d guest%s, %d player%s here", port, g->guests, g->guests == 1 ? "" : "s",
-             g->players, g->players == 1 ? "" : "s");
     } else {
         addrinfo hints{}, *res = nullptr;
         hints.ai_family = AF_INET;
@@ -625,6 +647,31 @@ bool Start() {
 bool Active() {
     static const bool on = Start();
     return on;
+}
+
+void Connect() {
+    if (!Active() || g->connected) return;
+    LOGR("netplay: connecting before the game starts");
+    uint32_t t0 = Ms();
+    while (!g->connected && Ms() - t0 < kConnectMs) {
+        MSG msg;
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        std::unique_lock<std::mutex> l(g->m);
+        g->wake.wait_for(l, std::chrono::milliseconds(15));
+        if (g->mode == Mode::Host && !g->connected && Ms() - t0 > 60000) {
+            bool some = false;
+            for (int i = 0; i < g->npr; i++)
+                if (g->pr[i].joined) some = true;
+            if (some) {
+                l.unlock();
+                HostStart();
+            }
+        }
+    }
+    // not connected yet: the first frame waits on (and gives up there)
 }
 
 int LocalController(int port) {
