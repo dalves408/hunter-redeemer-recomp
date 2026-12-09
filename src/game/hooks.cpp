@@ -13,6 +13,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <mutex>
+#include <set>
 #include <cstring>
 
 #include "app/app.h"
@@ -218,33 +220,67 @@ X86_FUNC(sub_002700A9) {
     ctx.esp += 12;  // ret 8
 }
 
+// --- round right-stick deadzone -----------------------------------------------------------------------------------
+//
+// The pad device's update (0x219430, reached through the thunk at 0x219620 that adjusts this) hands each raw stick axis (int16 at this-0x94, axes 0..3 = left x/y,
+// right x/y) to its own axis object, which applies a 30% deadzone and full output from 95% one axis at a time:
+// out = (|v|/32767 - 0.3) / 0.65. A square deadzone like that pulls every angle within about 20 degrees of an axis onto
+// it, so aiming round with the right stick stuck to eight directions even standing still. For the right stick the raw
+// pair is now reshaped first so that, after the per-axis mapping, the result points exactly where the stick does, with
+// a round 20% deadzone and full output from 95%. The raw values are put back afterwards for anything else reading them.
+X86_EXTERN_FUNC(__imp__sub_00219620);
+X86_FUNC(sub_00219620) {
+    uint32_t raw = ctx.ecx - X86_MEM32(ctx.ecx - 4) - 0x94 + 2 * 2;  // right stick x, y
+    int16_t orig[2];
+    std::memcpy(orig, base + raw, 4);
+    float x = orig[0] / 32767.0f, y = orig[1] / 32767.0f, m = std::sqrt(x * x + y * y);
+    int16_t shaped[2] = {0, 0};
+    constexpr float kDead = 0.20f, kFull = 0.95f, kAxisDead = 0.30f, kAxisSpan = 0.65f;
+    if (m > kDead) {
+        float s = std::min((m - kDead) / (kFull - kDead), 1.0f) / m;
+        float o[2] = {x * s, y * s};  // the output wanted from each axis, -1..1
+        for (int i = 0; i < 2; i++) {
+            float a = std::fabs(o[i]);
+            if (a < 1e-3f) continue;
+            float v = std::min(kAxisDead + kAxisSpan * a + 0.001f, 1.0f) * 32767.0f;
+            shaped[i] = int16_t(o[i] < 0 ? -v : v);
+        }
+    }
+    std::memcpy(base + raw, shaped, 4);
+    __imp__sub_00219620(ctx, base);
+    std::memcpy(base + raw, orig, 4);
+}
+
 // --- smooth aim while running -----------------------------------------------------------------------------------------
 //
 // The player (class vtable 0x2BB4EC; enemies use 0x2BB04C) keeps the right stick's aim as a world direction at +0xB98
-// (it falls back to the run direction when the stick is let go) and its body facing at +0xF08, which the end of the
-// update (0x36A0A) copies to +0xD98 for the rest of the frame. Standing, the body follows the aim at any angle. Running,
-// the console code holds the body to the run direction or 90/180 degrees from it (run, strafe, backpedal), so with
-// eight run directions the aim only ever landed on the eight compass points. The body now takes the aim direction
-// while the two are within 50 degrees of each other: that covers the snap (at most 45 degrees) and leaves alone the
-// game's own larger turns (hit reactions, scripted turns), which carry on as before.
-X86_EXTERN_FUNC(__imp__sub_00036A0A);
-X86_FUNC(sub_00036A0A) {
-    uint32_t obj = ctx.esi;
-    __imp__sub_00036A0A(ctx, base);
-    if (obj < 0x10000 || obj >= 0x4000000 || X86_MEM32(obj) != 0x2BB4ECu) return;
+// (it falls back to the run direction when the stick is let go) and its body facing at +0xF08. Standing, the body
+// follows the aim at any angle. Running, the per-frame update (0xAE7C0) sets the facing to the run direction, then
+// turns it by a stance angle picked from +0x131C (0 run, +-90 degrees strafe, 180 backpedal; the call to 0x14E7B0 that
+// returns to 0xAF204) and builds the model's orientation from the result. With eight run directions the aim only
+// ever landed on the eight compass points. Right after that turn the facing now becomes the aim when the two are
+// within 50 degrees of each other: that covers the snap (at most 45 degrees) and leaves the game's own larger turns
+// alone. The legs keep the stance's run, strafe or backpedal animation.
+X86_EXTERN_FUNC(__imp__sub_0014E7B0);
+X86_FUNC(sub_0014E7B0) {
+    uint32_t v = ctx.ecx;
+    bool stance = X86_MEM32(ctx.esp) == 0xAF204u;
+    __imp__sub_0014E7B0(ctx, base);
+    if (!stance || v < 0x10000 + 0xF08 || v >= 0x4000000) return;
+    uint32_t obj = v - 0xF08;
+    if (X86_MEM32(obj) != 0x2BB4ECu) return;
     float ax, ay, bx, by;
     std::memcpy(&ax, base + obj + 0xB98, 4);
     std::memcpy(&ay, base + obj + 0xB9C, 4);
-    std::memcpy(&bx, base + obj + 0xF08, 4);
-    std::memcpy(&by, base + obj + 0xF0C, 4);
+    std::memcpy(&bx, base + v, 4);
+    std::memcpy(&by, base + v + 4, 4);
     float al = std::sqrt(ax * ax + ay * ay), bl = std::sqrt(bx * bx + by * by);
-    if (!(al > 0.5f && al < 1.5f && bl > 0.5f && bl < 1.5f)) return;
-    float dot = (ax * bx + ay * by) / (al * bl), cross = (bx * ay - by * ax) / (al * bl);
-    float diff = std::atan2(cross, dot);
-    if (std::fabs(diff) < 1e-4f || std::fabs(diff) > 50.0f * 3.14159265f / 180.0f) return;
+    if (!(al > 0.5f && al < 1.5f && bl > 1e-4f)) return;
+    float diff = std::atan2((bx * ay - by * ax) / (al * bl), (ax * bx + ay * by) / (al * bl));
+    if (std::fabs(diff) > 50.0f * 3.14159265f / 180.0f) return;
     float nx = ax / al * bl, ny = ay / al * bl;
-    std::memcpy(base + obj + 0xF08, &nx, 4);
-    std::memcpy(base + obj + 0xF0C, &ny, 4);
-    std::memcpy(base + obj + 0xD98, &nx, 4);
-    std::memcpy(base + obj + 0xD9C, &ny, 4);
+    std::memcpy(base + v, &nx, 4);
+    std::memcpy(base + v + 4, &ny, 4);
 }
+
+

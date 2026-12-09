@@ -46,6 +46,10 @@ uintptr_t g_lo = 0, g_hi = 0;
 volatile bool g_on = false;
 volatile long g_guards = 0, g_steps = 0;
 thread_local bool t_rearm = false;
+thread_local uint64_t t_rip = 0;  // a write to the watched bytes is in flight from here
+struct Seq { uint64_t rip; float x, y; };
+Seq g_seq[256];
+long g_seq_n = 0;
 std::map<uint64_t, uint32_t> g_hits;  // host rip -> count
 SRWLOCK g_lock = SRWLOCK_INIT;
 void Arm() {
@@ -65,6 +69,7 @@ LONG CALLBACK Handler(EXCEPTION_POINTERS* e) {
             AcquireSRWLockExclusive(&g_lock);
             g_hits[e->ContextRecord->Rip]++;
             ReleaseSRWLockExclusive(&g_lock);
+            t_rip = e->ContextRecord->Rip;
         }
         t_rearm = true;
         e->ContextRecord->EFlags |= 0x100;
@@ -73,6 +78,13 @@ LONG CALLBACK Handler(EXCEPTION_POINTERS* e) {
     if (code == STATUS_SINGLE_STEP && t_rearm) {
         t_rearm = false;
         InterlockedIncrement(&g_steps);
+        if (t_rip) {  // the write has landed: keep the order of writers and what each left behind
+            float v[2];
+            std::memcpy(v, reinterpret_cast<void*>(g_lo), 8);
+            long i = InterlockedIncrement(&g_seq_n) - 1;
+            g_seq[i & 255] = {t_rip, v[0], v[1]};
+            t_rip = 0;
+        }
         if (g_on) Arm();
         return EXCEPTION_CONTINUE_EXECUTION;
     }
@@ -101,6 +113,12 @@ void Stop() {
     for (auto& [rip, n] : g_hits) LOGR("pad script: watch write from exe+0x%llX x%u", (unsigned long long)(rip - exe), n);
     g_hits.clear();
     ReleaseSRWLockExclusive(&g_lock);
+    long n = g_seq_n, from = n > 120 ? n - 120 : 0;
+    for (long i = from; i < n; i++) {
+        const Seq& q = g_seq[i & 255];
+        LOGR("pad script: watch seq exe+0x%llX -> %.1f %.3f %.3f", (unsigned long long)(q.rip - exe), std::atan2(q.y, q.x) * 57.29578f, q.x, q.y);
+    }
+    g_seq_n = 0;
 }
 }  // namespace watch
 
