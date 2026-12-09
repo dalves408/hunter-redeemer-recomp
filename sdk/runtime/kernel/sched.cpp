@@ -243,6 +243,13 @@ uint64_t ReadClock() {
     g_n_slices++;
     std::unique_lock<std::mutex> l(g_m);
     while (NextWhen() <= g_now) AdvanceOne(l);
+    // a thousand reads with nobody else to run: a wait on the clock (the movie player's, between its frames). The
+    // next timed event happens now, as when every thread waits; at 1 us a read a slow PC's spin let virtual time, and
+    // the movie, run at half speed
+    if (g_ready.empty()) {
+        g_owner = self;
+        AdvanceOne(l);
+    }
     if (!g_ready.empty()) {
         self->sched_state = kReady;
         g_ready.push_back(self);
