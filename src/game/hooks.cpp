@@ -10,11 +10,10 @@
 //
 // Addresses worth knowing: main 0x9DEF0 (frame loop at 0x9DF60), the intro movie loop 0x71C00 (BinkWait 0x21B3D0,
 // frame draw and swap 0x71810), the renderer's swap method 0x1AF6F0.
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
-#include <mutex>
-#include <set>
 #include <cstring>
 
 #include "app/app.h"
@@ -36,6 +35,8 @@
 namespace {
 
 bool IsFourByThree(float aspect) { return std::fabs(aspect - 4.0f / 3.0f) < 0.02f; }
+
+std::atomic<uint32_t> g_view_camera{0};
 
 // how often the game sets a camera up, logged every few seconds while testing (XBE_CAMERA_LOG)
 void Count(const char* what) {
@@ -74,7 +75,10 @@ X86_FUNC(sub_001512B0) {
     uint32_t cam = ctx.ecx;
     Count("fov");
     __imp__sub_001512B0(ctx, base);
-    if (IsFourByThree(X86_MEMF32(cam + 0x38))) Widen(base, cam);
+    if (IsFourByThree(X86_MEMF32(cam + 0x38))) {
+        Widen(base, cam);
+        g_view_camera = cam;  // the 3D view's camera (0x6F2AA0 in play), for mouse aiming
+    }
 }
 
 // as the game's: the rectangle's extents and aspect, then the projection (0x1512E0); widened in between
@@ -218,6 +222,39 @@ X86_FUNC(sub_002700A9) {
         X86_MEM32(obj + 0x2C) = uint32_t(t >> 32);
     }
     ctx.esp += 12;  // ret 8
+}
+
+// --- the player, for mouse aiming -----------------------------------------------------------------------------------
+//
+// The player's per-frame update (0xAE7C0, this in ecx; class vtable 0x2BB4EC) runs while it is in play. Mouse aiming
+// (src/common/mouse_aim.cpp) reads the newest one's world position (+0x38) to aim from it.
+namespace {
+std::atomic<uint32_t> g_player{0};
+std::atomic<int64_t> g_player_seen{0};  // steady clock, ms
+int64_t NowMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+}  // namespace
+
+namespace hunter {
+// the camera the 3D view was last set up with: +0x3C left, +0x40 bottom, +0x44 right, +0x48 top at +0x4C near, and at
+// +0x80 its view matrix (row vectors, world to camera: x right, y down the screen, z ahead)
+uint32_t ViewCamera() { return g_view_camera.load(); }
+
+uint32_t PlayerObject() {
+    return NowMs() - g_player_seen.load() < 250 ? g_player.load() : 0;
+}
+}  // namespace hunter
+
+X86_EXTERN_FUNC(__imp__sub_000AE7C0);
+X86_FUNC(sub_000AE7C0) {
+    uint32_t obj = ctx.ecx;
+    if (obj >= 0x10000 && obj < 0x4000000 && X86_MEM32(obj) == 0x2BB4ECu) {
+        g_player = obj;
+        g_player_seen = NowMs();
+    }
+    __imp__sub_000AE7C0(ctx, base);
 }
 
 // --- round right-stick deadzone -----------------------------------------------------------------------------------

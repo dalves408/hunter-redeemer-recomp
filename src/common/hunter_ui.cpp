@@ -33,7 +33,7 @@ const char* const kOffOn[2] = {"Off", "On"};
 
 const KeyRow kKeys[] = {
     {"Left stick", "W A S D"},
-    {"Right stick", "Arrow keys"},
+    {"Right stick", "Mouse aim / arrow keys"},
     {"A", "Space"},
     {"B", "Q / Backspace"},
     {"X", "E"},

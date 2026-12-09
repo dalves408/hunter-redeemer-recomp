@@ -28,6 +28,10 @@
 #include "core/log.h"
 #include "gpu/backend.h"
 
+namespace mouseaim {
+void SetTestCursor(float fx, float fy);  // src/common/mouse_aim.cpp
+}  // namespace mouseaim
+
 namespace testpad {
 
 namespace {
@@ -218,6 +222,14 @@ void Pad(int port, input::Pad& p) {
             int16_t x = int16_t(std::lround(std::cos(a) * 32767)), y = int16_t(std::lround(std::sin(a) * 32767));
             if (s.what[0] == 'r') p.rx = x, p.ry = y;
             else p.lx = x, p.ly = y;
+            continue;
+        }
+        if (s.what.compare(0, 5, "mouse") == 0) {  // mouse<x>_<y>: the cursor at that spot of the 4:3 frame, 0..1
+            const char* q = s.what.c_str() + 5;
+            char* end = nullptr;
+            float x = std::strtof(q, &end);
+            float y = end && *end == '_' ? std::strtof(end + 1, nullptr) : 0.5f;
+            mouseaim::SetTestCursor(x, y);
             continue;
         }
         if (s.what == "rs_spin" || s.what == "ls_spin") {

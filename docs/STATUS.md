@@ -74,7 +74,7 @@ with `LOGR` or `LOGE`.
 - The remaining unmapped D3D entries the game calls directly were triaged as safe library code on guest memory (lock
   wrappers, allocation, getters, `D3DERR` stubs). Watch for these if anything misbehaves: `0x2538F0` (resource
   helper, 13 callers) and `0x250BC0` (reads `device + 0x980`).
-- Mouse aiming (relative mouse to right stick) and remappable keys.
+- Remappable keys. (Mouse aiming at the cursor is in: src/common/mouse_aim.cpp.)
 - XDK 5558 DSOUND, XPP and vblank layout keys are still 5849's.
 - Real icon art for `resources/hunter_redeemer.ico` (a placeholder monogram now), and the Redump dump entry
   (`dumps`) and GitHub `repo` for `recomplauncher.json` once the release repository exists.

@@ -13,6 +13,16 @@ namespace testpad {
 void Pad(int port, input::Pad& p);
 }  // namespace testpad
 
+// src/common/mouse_aim.cpp: the right stick toward the mouse cursor while the mouse is in use
+namespace mouseaim {
+void Apply(int port, input::Pad& p);
+}  // namespace mouseaim
+
+static void PadHook(int port, input::Pad& p) {
+    testpad::Pad(port, p);
+    mouseaim::Apply(port, p);
+}
+
 // what the runtime asks of the game; strings must be set, hooks may stay null
 const app::GameInfo app::kGame = {
     .title = L"Hunter: The Reckoning - Redeemer",  // window and splash
@@ -31,7 +41,7 @@ const app::GameInfo app::kGame = {
     .window = nullptr,                              // the game window is up
     .message = overlay::Message,                    // window messages first; true takes one (Esc, F1)
     .ui = nullptr,                                  // ImGui drawing each frame
-    .pad = testpad::Pad,                            // changes a polled pad: XBE_PAD_SCRIPT for testing
+    .pad = PadHook,                                 // changes a polled pad: XBE_PAD_SCRIPT, mouse aiming
     .rumble = nullptr,                              // changes a rumble before it is set
     .present = overlay::Present,                    // each Swap on the title's thread: the menus pause here
     .four_by_three = true,                          // Redeemer draws 4:3 only: shown 4:3 with bars, never stretched

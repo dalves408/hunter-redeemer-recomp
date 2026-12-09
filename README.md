@@ -99,7 +99,7 @@ has focus:
 | Xbox | Keyboard / mouse |
 |---|---|
 | Left stick | W A S D |
-| Right stick | Arrow keys |
+| Right stick | Mouse (aims at the cursor) or arrow keys |
 | A / B / X / Y | Space / Q or Backspace / E / R |
 | Black / White | C / F |
 | Left / right trigger | Right mouse or Left Shift / left mouse or Left Ctrl |
