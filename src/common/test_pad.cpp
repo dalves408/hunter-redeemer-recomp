@@ -11,6 +11,7 @@
 #include <chrono>
 #include <cmath>
 #include <fstream>
+#include <map>
 #include <cstdlib>
 #include <cstring>
 #include <sstream>
@@ -36,6 +37,72 @@ struct Step {
     std::string what;
     bool done = false;  // capture: once
 };
+
+// watch<hex>: while the step runs, a guard page catches writes to the 16 bytes at that guest address and the host code
+// addresses that made them are logged when it ends (llvm-symbolizer turns them into the recompiled sub_ functions)
+namespace watch {
+uint8_t* g_page = nullptr;
+uintptr_t g_lo = 0, g_hi = 0;
+volatile bool g_on = false;
+volatile long g_guards = 0, g_steps = 0;
+thread_local bool t_rearm = false;
+std::map<uint64_t, uint32_t> g_hits;  // host rip -> count
+SRWLOCK g_lock = SRWLOCK_INIT;
+void Arm() {
+    DWORD old;
+    if (!VirtualProtect(g_page, 4096, PAGE_READWRITE | PAGE_GUARD, &old)) {
+        static int n = 0;
+        if (n++ < 3) LOGR("pad script: watch VirtualProtect failed %lu", GetLastError());
+    }
+}
+LONG CALLBACK Handler(EXCEPTION_POINTERS* e) {
+    DWORD code = e->ExceptionRecord->ExceptionCode;
+    if (code == STATUS_GUARD_PAGE_VIOLATION && g_on) {
+        uintptr_t a = e->ExceptionRecord->ExceptionInformation[1];
+        if ((a & ~uintptr_t(4095)) != uintptr_t(g_page)) return EXCEPTION_CONTINUE_SEARCH;
+        InterlockedIncrement(&g_guards);
+        if (e->ExceptionRecord->ExceptionInformation[0] == 1 && a + 8 > g_lo && a < g_hi) {
+            AcquireSRWLockExclusive(&g_lock);
+            g_hits[e->ContextRecord->Rip]++;
+            ReleaseSRWLockExclusive(&g_lock);
+        }
+        t_rearm = true;
+        e->ContextRecord->EFlags |= 0x100;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    if (code == STATUS_SINGLE_STEP && t_rearm) {
+        t_rearm = false;
+        InterlockedIncrement(&g_steps);
+        if (g_on) Arm();
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+void Start(uint32_t guest) {
+    static void* veh = AddVectoredExceptionHandler(1, Handler);
+    (void)veh;
+    uint8_t* p = static_cast<uint8_t*>(kernel::HostPtr(guest));
+    g_page = reinterpret_cast<uint8_t*>(uintptr_t(p) & ~uintptr_t(4095));
+    g_lo = uintptr_t(p);
+    g_hi = g_lo + 16;
+    g_on = true;
+    MEMORY_BASIC_INFORMATION mi{};
+    VirtualQuery(g_page, &mi, sizeof(mi));
+    LOGR("pad script: watching guest %08X (host %p, type %lx protect %lx)", guest, (void*)p, mi.Type, mi.Protect);
+    Arm();
+}
+void Stop() {
+    g_on = false;
+    DWORD old;
+    VirtualProtect(g_page, 4096, PAGE_READWRITE, &old);
+    uintptr_t exe = uintptr_t(GetModuleHandleW(nullptr));
+    LOGR("pad script: watch stopped: %ld guard hits, %ld rearms, %zu writers", g_guards, g_steps, g_hits.size());
+    AcquireSRWLockExclusive(&g_lock);
+    for (auto& [rip, n] : g_hits) LOGR("pad script: watch write from exe+0x%llX x%u", (unsigned long long)(rip - exe), n);
+    g_hits.clear();
+    ReleaseSRWLockExclusive(&g_lock);
+}
+}  // namespace watch
 
 std::vector<Step> Parse(const char* text) {
     std::vector<Step> steps;
@@ -91,6 +158,16 @@ void Pad(int port, input::Pad& p) {
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count());
     p.connected = true;
     for (Step& s : steps) {
+        if (s.what.compare(0, 5, "watch") == 0) {
+            if (now >= s.from && now < s.to && !s.done) {
+                s.done = true;
+                watch::Start(uint32_t(std::strtoul(s.what.c_str() + 5, nullptr, 16)));
+            } else if (now >= s.to && s.done && s.what.back() != '!') {
+                s.what += '!';
+                watch::Stop();
+            }
+            continue;
+        }
         if (now < s.from || now >= s.to) continue;
         if (s.what == "capture") {
             if (!s.done) {

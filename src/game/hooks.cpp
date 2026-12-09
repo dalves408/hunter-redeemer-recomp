@@ -217,3 +217,34 @@ X86_FUNC(sub_002700A9) {
     }
     ctx.esp += 12;  // ret 8
 }
+
+// --- smooth aim while running -----------------------------------------------------------------------------------------
+//
+// The player (class vtable 0x2BB4EC; enemies use 0x2BB04C) keeps the right stick's aim as a world direction at +0xB98
+// (it falls back to the run direction when the stick is let go) and its body facing at +0xF08, which the end of the
+// update (0x36A0A) copies to +0xD98 for the rest of the frame. Standing, the body follows the aim at any angle. Running,
+// the console code holds the body to the run direction or 90/180 degrees from it (run, strafe, backpedal), so with
+// eight run directions the aim only ever landed on the eight compass points. The body now takes the aim direction
+// while the two are within 50 degrees of each other: that covers the snap (at most 45 degrees) and leaves alone the
+// game's own larger turns (hit reactions, scripted turns), which carry on as before.
+X86_EXTERN_FUNC(__imp__sub_00036A0A);
+X86_FUNC(sub_00036A0A) {
+    uint32_t obj = ctx.esi;
+    __imp__sub_00036A0A(ctx, base);
+    if (obj < 0x10000 || obj >= 0x4000000 || X86_MEM32(obj) != 0x2BB4ECu) return;
+    float ax, ay, bx, by;
+    std::memcpy(&ax, base + obj + 0xB98, 4);
+    std::memcpy(&ay, base + obj + 0xB9C, 4);
+    std::memcpy(&bx, base + obj + 0xF08, 4);
+    std::memcpy(&by, base + obj + 0xF0C, 4);
+    float al = std::sqrt(ax * ax + ay * ay), bl = std::sqrt(bx * bx + by * by);
+    if (!(al > 0.5f && al < 1.5f && bl > 0.5f && bl < 1.5f)) return;
+    float dot = (ax * bx + ay * by) / (al * bl), cross = (bx * ay - by * ax) / (al * bl);
+    float diff = std::atan2(cross, dot);
+    if (std::fabs(diff) < 1e-4f || std::fabs(diff) > 50.0f * 3.14159265f / 180.0f) return;
+    float nx = ax / al * bl, ny = ay / al * bl;
+    std::memcpy(base + obj + 0xF08, &nx, 4);
+    std::memcpy(base + obj + 0xF0C, &ny, 4);
+    std::memcpy(base + obj + 0xD98, &nx, 4);
+    std::memcpy(base + obj + 0xD9C, &ny, 4);
+}
