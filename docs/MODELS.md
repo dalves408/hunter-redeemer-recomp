@@ -9,13 +9,13 @@ Code: `tools/io_hunter_redeemer/` (a Blender add-on, also used by `tools/hr_mode
    - base game: `python -I tools/jam.py extract assets/Media/playerjam.jam <folder>` (the hunters are under `HUNTERS/`)
    - a DLC costume set: `python -I tools/jam.py extract <...>/TDATA/5655002d/$c/5655002d00000001/content.jam <folder>`
 2. Either
-   - in Blender (3.6 or later): `python -I tools/hr_model.py zip` makes `io_hunter_redeemer.zip`; install it in
+   - in Blender (tested with 5.3.1; 3.6 or later should work): `python -I tools/hr_model.py zip` makes `io_hunter_redeemer.zip`; install it in
      Edit > Preferences > Add-ons > Install..., then File > Import > Hunter Redeemer model (.xgg) and pick e.g.
      `HUNTERS/KAYLIE/KAYLIE.xgg`;
    - or convert to glTF and import that anywhere: `python -I tools/hr_model.py glb <file.xgg> [out.glb]`
      (`glb-all <folder> <out folder>` does a whole tree).
 
-The importer reads the mesh (`.xgg`), the skeleton beside it (`.akc`, same name), the materials (`.agm`) and their
+The importer reads the mesh (`.xgg`), the skeleton beside it (`.akc`, same name), the materials (`.agm`, `.ags`) and their
 textures (`.dds`).
 
 ## What comes in
