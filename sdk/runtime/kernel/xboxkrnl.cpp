@@ -3,6 +3,7 @@
 #include <chrono>
 #include <cstdio>
 #include <ctime>
+#include <mutex>
 
 #include "app/app.h"
 #include "kernel/crypto.h"
@@ -58,6 +59,8 @@ void PutAnsi(uint32_t str, const char* text) {
 
 uint8_t& Irql() { return G<uint8_t>(Current()->kpcr + 0x24); }
 
+std::recursive_mutex g_dispatch;
+
 int64_t TimeoutArg(uint32_t ptr) { return ptr ? int64_t(R64(ptr)) : INT64_MAX; }
 
 // KSYSTEM_TIME: readers retry until High1Time equals High2Time
@@ -74,6 +77,15 @@ uint64_t InterruptTime() {
 }
 
 }  // namespace
+
+void SetIrql(uint8_t irql) {
+    uint8_t old = Irql();
+    if (old < 2 && irql >= 2) g_dispatch.lock();
+    Irql() = irql;
+    if (old >= 2 && irql < 2) g_dispatch.unlock();
+}
+
+uint8_t GetIrql() { return Irql(); }
 
 uint32_t g_tick_count_va = 0;
 uint32_t g_launch_data_page_va = 0;
@@ -191,25 +203,25 @@ KERNEL_EXPORT(122, KeLeaveCriticalRegion, 0) { return 0; }
 
 KERNEL_FASTCALL(160, KfRaiseIrql) {
     uint8_t old = Irql();
-    Irql() = uint8_t(ctx.ecx);
+    if (uint8_t(ctx.ecx) > old) SetIrql(uint8_t(ctx.ecx));
     return old;
 }
 
 KERNEL_FASTCALL(161, KfLowerIrql) {
-    Irql() = uint8_t(ctx.ecx);
+    if (uint8_t(ctx.ecx) < Irql()) SetIrql(uint8_t(ctx.ecx));
     return 0;
 }
 
 KERNEL_EXPORT(129, KeRaiseIrqlToDpcLevel, 0) {
     uint8_t old = Irql();
-    Irql() = 2;
+    if (old < 2) SetIrql(2);
     return old;
 }
 
 // one processor: synch level is dispatch level
 KERNEL_EXPORT(130, KeRaiseIrqlToSynchLevel, 0) {
     uint8_t old = Irql();
-    Irql() = 2;
+    if (old < 2) SetIrql(2);
     return old;
 }
 
