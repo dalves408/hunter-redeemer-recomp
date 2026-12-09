@@ -196,3 +196,24 @@ X86_FUNC(sub_000E3D14) {
     }
     __imp__sub_000E3D14(ctx, base);
 }
+
+// --- DirectSound timing list (a crash after pausing) ----------------------------------------------------------------
+//
+// 0x2700A9 (DSOUND section, thiscall list, ret 8) adds a 64-bit time to field +0x28 of each object in a list (count
+// at +8, array at +0); the library's clock calls it (0x26E8E3 by way of 0x27025B) when the game sets the sound time,
+// as it does around a pause (the save menu). The host's DirectSound makes its own sound objects, so the library's list
+// can hold empty slots the console's code never had: it wrote through a null pointer and the game crashed
+// (C0000005 writing guest 0x28). The same loop, skipping empty slots; the host's own sounds keep their own time.
+X86_FUNC(sub_002700A9) {
+    uint32_t list = ctx.ecx;
+    uint32_t lo = X86_MEM32(ctx.esp + 4), hi = X86_MEM32(ctx.esp + 8);
+    uint32_t count = X86_MEM32(list + 8), items = X86_MEM32(list);
+    for (uint32_t i = 0; i < count; i++) {
+        uint32_t obj = items ? X86_MEM32(items + i * 4) : 0;
+        if (!obj) continue;
+        uint64_t t = (uint64_t(X86_MEM32(obj + 0x2C)) << 32 | X86_MEM32(obj + 0x28)) + (uint64_t(hi) << 32 | lo);
+        X86_MEM32(obj + 0x28) = uint32_t(t);
+        X86_MEM32(obj + 0x2C) = uint32_t(t >> 32);
+    }
+    ctx.esp += 12;  // ret 8
+}

@@ -4,11 +4,15 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <atomic>
 #include <map>
+#include <mutex>
+#include <set>
 
 #include "kernel/disc.h"
 #include "kernel/kernel.h"
 #include "kernel/exports.h"
+#include "kernel/host_file.h"
 
 namespace fs = std::filesystem;
 
@@ -80,14 +84,56 @@ struct File : Object {
     bool delete_on_close = false;
     std::mutex io;  // threads sharing a handle: seek and transfer stay together
     File() : Object(ObjType::File) {}
-    ~File() override {
-        if (fp) std::fclose(fp);
-        if (delete_on_close) {
-            std::error_code ec;
-            fs::remove(host, ec);
+    ~File() override;
+};
+
+// Deleting: the console marks a file or folder delete on close and removes it when its last handle closes, even
+// while other handles have it open; Windows refuses to remove a file another handle still has open. A refused
+// removal waits here and is tried again as each handle closes. Every refusal is logged (a saved game that would
+// not delete said "There was a problem deleting a saved game from the Xbox hard disk").
+// XBE_FILE_LOG=1: every file and folder the game opens, and every delete, into the log (developer)
+bool FileLog() {
+    static const bool on = std::getenv("XBE_FILE_LOG") != nullptr;
+    return on;
+}
+
+std::mutex g_pending_lock;
+std::set<std::string> g_pending_deletes;
+
+bool RemoveHost(const fs::path& host, const char* why) {
+    std::error_code ec;
+    if (fs::remove(host, ec) || !fs::exists(host)) return true;
+    static std::atomic<int> n{0};
+    if (n++ < 40) LOGR("files: cannot %s %s: %s", why, host.string().c_str(), ec.message().c_str());
+    return false;
+}
+
+void RetryPendingDeletes() {
+    std::lock_guard<std::mutex> lock(g_pending_lock);
+    for (auto it = g_pending_deletes.begin(); it != g_pending_deletes.end();) {
+        std::error_code ec;
+        if (fs::remove(*it, ec) || !fs::exists(*it)) {
+            LOGR("files: deleted %s (after its other handles closed)", it->c_str());
+            it = g_pending_deletes.erase(it);
+        } else {
+            ++it;
         }
     }
-};
+}
+
+File::~File() {
+    if (fp) std::fclose(fp);
+    if (delete_on_close && !host.empty() && !RemoveHost(host, dir ? "remove the folder" : "delete")) {
+        std::lock_guard<std::mutex> lock(g_pending_lock);
+        g_pending_deletes.insert(host.string());
+    }
+    bool pending;
+    {
+        std::lock_guard<std::mutex> lock(g_pending_lock);
+        pending = !g_pending_deletes.empty();
+    }
+    if (pending) RetryPendingDeletes();
+}
 
 struct Link : Object {
     std::string target;
@@ -359,6 +405,9 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
         f->host = host;
         f->xbox = Normalize(name);
         f->dir = true;
+        f->delete_on_close = options & 0x1000;  // FILE_DELETE_ON_CLOSE: removed when its last handle closes
+        if (FileLog()) LOGR("files: open folder %s -> %s (disposition %u options %X)", name.c_str(), host.c_str(),
+                            disposition, options);
         W32(handle_out, NewHandle(f));
         IoStatus(iosb, kSuccess, info);
         return kSuccess;
@@ -406,8 +455,8 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
         IoStatus(iosb, kObjectPathNotFound, 0);
         return kObjectPathNotFound;
     }
-    FILE* fp = std::fopen(host.c_str(), mode);
-    if (!fp && std::string(mode) == "r+b") fp = std::fopen(host.c_str(), "rb");  // read only media
+    FILE* fp = HostOpen(host, mode);
+    if (!fp && std::string(mode) == "r+b") fp = HostOpen(host, "rb");  // read only media
     if (!fp) {
         LOGW("NtCreateFile: cannot open %s", host.c_str());
         IoStatus(iosb, kAccessDenied, 0);
@@ -418,6 +467,8 @@ KERNEL_EXPORT(190, NtCreateFile, 9) {
     f->xbox = Normalize(name);
     f->fp = fp;
     f->delete_on_close = options & 0x1000;  // FILE_DELETE_ON_CLOSE
+    if (FileLog()) LOGR("files: open %s -> %s (disposition %u options %X, %s)", name.c_str(), host.c_str(), disposition,
+                        options, info == 2 ? "created" : info == 3 ? "overwritten" : "opened");
     W32(handle_out, NewHandle(f));
     IoStatus(iosb, kSuccess, info);
     LOG_FIRST(400, "open %s", name.c_str());
@@ -435,6 +486,7 @@ KERNEL_EXPORT(202, NtOpenFile, 6) {
     std::error_code ec;
     if (host.empty() || !fs::exists(host, ec)) {
         LOG_FIRST(200, "missing %s", name.c_str());
+        if (FileLog()) LOGR("files: NtOpenFile %s (root %X) -> %s: missing", name.c_str(), root, host.c_str());
         IoStatus(iosb, kObjectNameNotFound, 5);
         return host.empty() ? kObjectPathNotFound : kObjectNameNotFound;
     }
@@ -442,9 +494,10 @@ KERNEL_EXPORT(202, NtOpenFile, 6) {
     f->host = host;
     f->xbox = Normalize(name);
     f->dir = fs::is_directory(host, ec);
+    if (FileLog()) LOGR("files: NtOpenFile %s (root %X) -> %s%s", name.c_str(), root, host.c_str(), f->dir ? " (folder)" : "");
     if (!f->dir) {
-        f->fp = std::fopen(host.c_str(), "r+b");
-        if (!f->fp) f->fp = std::fopen(host.c_str(), "rb");
+        f->fp = HostOpen(host, "r+b");
+        if (!f->fp) f->fp = HostOpen(host, "rb");
         if (!f->fp) return kAccessDenied;
     }
     (void)options;
@@ -565,15 +618,23 @@ KERNEL_EXPORT(226, NtSetInformationFile, 5) {
             break;
         case 13:  // disposition
             f->delete_on_close = G<uint8_t>(in) != 0;
+            if (FileLog()) LOGR("files: delete on close %u: %s", unsigned(f->delete_on_close), f->host.string().c_str());
             break;
         case 10: {  // rename: ReplaceIfExists, RootDirectory, FileName (ANSI_STRING inline)
             uint32_t root = R32(in + 4);
             std::string target = ReadAnsiString(in + 8);
             std::string host = ResolvePath(target, root);
             if (host.empty()) return kObjectPathNotFound;
+            if (!G<uint8_t>(in) && fs::exists(host, ec)) return kObjectNameCollision;  // ReplaceIfExists
             if (f->fp) std::fflush(f->fp);
             fs::rename(f->host, host, ec);
-            if (ec) return kAccessDenied;
+            if (ec) {
+                static std::atomic<int> n{0};
+                if (n++ < 40) LOGR("files: cannot move %s to %s: %s", f->host.string().c_str(), host.c_str(),
+                                   ec.message().c_str());
+                return kAccessDenied;
+            }
+            if (FileLog()) LOGR("files: moved %s to %s", f->host.string().c_str(), host.c_str());
             f->host = host;
             break;
         }
@@ -650,6 +711,9 @@ KERNEL_EXPORT(207, NtQueryDirectoryFile, 10) {
         }
         f->next = 0;
         f->listed = true;
+        if (FileLog())
+            LOGR("files: list %s pattern \"%s\": %zu entries", f->host.string().c_str(), pat.c_str(),
+                 f->entry ? f->disc_entries.size() : f->entries.size());
     }
     if (f->next >= (f->entry ? f->disc_entries.size() : f->entries.size())) {
         IoStatus(iosb, kNoMoreFiles, 0);
@@ -690,8 +754,8 @@ KERNEL_EXPORT(210, NtQueryFullAttributesFile, 2) {
 
 KERNEL_EXPORT(195, NtDeleteFile, 1) {
     std::string host = ResolvePath(ReadAnsiString(R32(a[0] + 4)), R32(a[0]));
-    std::error_code ec;
-    if (host.empty() || !fs::remove(host, ec)) return kObjectNameNotFound;
+    if (host.empty() || !fs::exists(host)) return kObjectNameNotFound;
+    if (!RemoveHost(host, "delete")) return kAccessDenied;
     return kSuccess;
 }
 
