@@ -755,6 +755,7 @@ void Render(float* out, uint32_t frames) {
 
 int64_t NowMs() {
     using namespace std::chrono;
+    if (kernel::sched::On()) return int64_t(kernel::sched::Now() / 1000000);
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
@@ -762,10 +763,43 @@ void Run(X86Context& ctx, const std::vector<Done>& done) {
     for (const Done& d : done) CallGuest(ctx, d.callback, {d.context, d.packet_context, d.status});
 }
 
+// deterministic scheduler: the mix moves with virtual time, 10 ms at a time, into a queue the output takes from; what
+// the voices do (cursors, notifications, completions) then happens at the same virtual times every run
+std::mutex g_queue_lock;
+std::deque<float> g_queue;
+constexpr uint32_t kVirtualFrames = 480;
+
+void RenderVirtual(uint64_t when) {
+    static std::vector<float> buf(kVirtualFrames * 2);
+    Render(buf.data(), kVirtualFrames);
+    {
+        std::lock_guard<std::mutex> lock(g_queue_lock);
+        g_queue.insert(g_queue.end(), buf.begin(), buf.end());
+        constexpr size_t kMax = 48000 / 4 * 2;  // a quarter second: past that the oldest goes
+        if (g_queue.size() > kMax) g_queue.erase(g_queue.begin(), g_queue.begin() + (g_queue.size() - kMax));
+    }
+    when += 10000000;
+    kernel::sched::At(when, [when] { RenderVirtual(when); });
+}
+
+void TakeQueued(float* out, uint32_t frames) {
+    std::lock_guard<std::mutex> lock(g_queue_lock);
+    size_t n = std::min<size_t>(g_queue.size(), size_t(frames) * 2);
+    std::copy(g_queue.begin(), g_queue.begin() + n, out);
+    g_queue.erase(g_queue.begin(), g_queue.begin() + n);
+    std::fill(out + n, out + size_t(frames) * 2, 0.0f);
+}
+
 void Start() {
     if (g_started) return;
     g_started = true;
-    audio::StartOutput(Render);
+    if (kernel::sched::On()) {
+        audio::StartOutput(TakeQueued);
+        uint64_t first = kernel::sched::Now() + 10000000;
+        kernel::sched::At(first, [first] { RenderVirtual(first); });
+    } else {
+        audio::StartOutput(Render);
+    }
     // for a title that never calls DirectSoundDoWork: its callbacks come from here instead
     StartHostThread("dsound", [](X86Context& ctx) {
         constexpr int64_t kPumpMs = 250;
@@ -773,7 +807,13 @@ void Start() {
             std::vector<Done> done;
             {
                 std::unique_lock<std::recursive_mutex> lock(g_lock);
-                g_done_cv.wait_for(lock, std::chrono::milliseconds(50));
+                if (kernel::sched::On()) {
+                    lock.unlock();
+                    kernel::sched::SleepUntil(kernel::sched::Now() + 50000000);
+                    lock.lock();
+                } else {
+                    g_done_cv.wait_for(lock, std::chrono::milliseconds(50));
+                }
                 if (NowMs() - g_pumped < kPumpMs) continue;
                 done.assign(g_done.begin(), g_done.end());
                 g_done.clear();

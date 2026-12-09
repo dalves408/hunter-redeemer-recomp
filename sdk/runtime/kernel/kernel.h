@@ -164,6 +164,13 @@ struct Thread : Object {
     std::deque<std::array<uint32_t, 4>> apcs;  // routine, arg1, arg2, arg3
     std::condition_variable resume_cv;
     X86Context* ctx = nullptr;
+    // deterministic scheduler (sched.cpp): its state, the turn handed to it, the block a wake-up belongs to
+    int sched_state = 0;
+    bool sched_go = false;
+    bool sched_admitted = false;
+    uint64_t sched_block = 0;
+    const char* sched_where = "";  // watchdog: where in the scheduler it last was
+    std::condition_variable sched_cv;
     Thread() : Object(ObjType::Thread) {}
 };
 using ThreadRef = std::shared_ptr<Thread>;
@@ -185,6 +192,27 @@ void SuspendPoint();           // blocks the current thread while it is suspende
 bool RunApcs(Thread& t);
 void QueueApc(Thread& t, uint32_t routine, uint32_t a1, uint32_t a2, uint32_t a3);
 std::vector<ThreadRef> Threads();
+
+// Deterministic scheduler (HR_DET, app/det.h): like the console's one processor, one guest thread runs at a time and
+// hands its turn on only where it waits, sleeps, yields, ends or reads the clock often. Time is virtual: it moves 1 us
+// per clock read and jumps to the next timer, timeout or device event when every thread waits. Off, all of it does
+// nothing and the threads run free as before.
+namespace sched {
+bool On();
+uint64_t Now();                     // virtual nanoseconds
+uint64_t ReadClock();               // a guest clock read: 1 us more, and every 1000 a chance for others to run
+void Advance(uint64_t ns);          // a busy wait the title asked for (KeStallExecutionProcessor)
+int64_t Deadline(int64_t due);      // NT due time (negative relative, positive absolute) as virtual ns
+void Admit(Thread& t);              // a new thread queues for its first turn (its creator, in order)
+void FirstTurn();                   // the new thread, before its guest code: waits for that turn
+void Leave();                       // the thread ends
+void PrepareBlock();                // about to Block: a Ready from here on is not lost
+void Block(uint64_t deadline);      // gives up the turn until Ready, or virtual deadline (0 none)
+void Ready(Thread* t);              // a blocked thread may run again
+void Yield();                       // ready threads run first
+void SleepUntil(uint64_t deadline); // PrepareBlock and Block
+void At(uint64_t when, std::function<void()> fn);  // a device event at a virtual time, host code only
+}  // namespace sched
 
 // files
 void MountDefaults(const std::string& game_dir, const std::string& data_dir);

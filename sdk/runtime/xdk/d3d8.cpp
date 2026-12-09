@@ -17,6 +17,7 @@
 #include <unordered_set>
 
 #include "app/app.h"
+#include "app/det.h"
 #include "core/diag.h"
 #include "gpu/backend.h"
 #include "gpu/shaders.h"
@@ -365,9 +366,17 @@ void VerticalBlank(X86Context& ctx) {
     using clock = std::chrono::steady_clock;
     uint32_t info = mem::AllocSystem(12), shown = 0;
     auto next = clock::now();
+    // deterministic scheduler: every 1/60 s of virtual time
+    constexpr uint64_t kVirtualFrame = 16666667;
+    uint64_t vnext = kernel::sched::On() ? (kernel::sched::Now() / kVirtualFrame + 1) * kVirtualFrame : 0;
     for (;;) {
-        next = std::max(next + std::chrono::microseconds(16667), clock::now());
-        std::this_thread::sleep_until(next);
+        if (kernel::sched::On()) {
+            kernel::sched::SleepUntil(vnext);
+            vnext += kVirtualFrame;
+        } else {
+            next = std::max(next + std::chrono::microseconds(16667), clock::now());
+            std::this_thread::sleep_until(next);
+        }
         uint32_t count = Dev(XDK_CDevice_VBlankCount) + 1, swaps = Dev(kDevSwapCount);
         SetDev(XDK_CDevice_VBlankCount, count);
         ObjectRef event = FromPointer(kDevice + XDK_CDevice_VBlankEvent);
@@ -381,7 +390,8 @@ void VerticalBlank(X86Context& ctx) {
         }
         shown = swaps;
         // the title clears the event in its own memory before a wait, which the host object does not see
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (kernel::sched::On()) kernel::sched::SleepUntil(kernel::sched::Now() + 1000000);
+        else std::this_thread::sleep_for(std::chrono::milliseconds(1));
         ResetEvent(*event);
     }
 }
@@ -541,6 +551,10 @@ HLE_STDCALL(D3D_MakeRequestedSpace, 2) {
 }
 
 HLE_STDCALL(D3DDevice_BlockUntilVerticalBlank, 0) {
+    if (kernel::sched::On()) {
+        kernel::sched::SleepUntil((kernel::sched::Now() / 16666667 + 1) * 16666667);
+        return 0;
+    }
     std::this_thread::sleep_for(std::chrono::milliseconds(16));
     return 0;
 }
@@ -553,7 +567,9 @@ HLE_STDCALL(D3DDevice_GetRasterStatus, 1) {
     uint32_t shown = g_buffers[0] ? (R32(g_buffers[0] + 0x10) >> 12 & 0xFFF) + 1 : kShownLines;
     uint32_t lines = shown + shown * kBlankLines / kShownLines;
     auto now = std::chrono::steady_clock::now().time_since_epoch();
-    int64_t into_frame = std::chrono::duration_cast<std::chrono::microseconds>(now).count() % kFrameMicroseconds;
+    int64_t us = kernel::sched::On() ? int64_t(kernel::sched::ReadClock() / 1000)
+                                     : std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+    int64_t into_frame = us % kFrameMicroseconds;
     uint32_t line = uint32_t(into_frame * lines / kFrameMicroseconds);
     W32(a[0], line >= shown);
     W32(a[0] + 4, line < shown ? line : 0);
@@ -648,6 +664,14 @@ std::atomic<uint32_t> g_presents{0};
 }  // namespace
 
 HLE_STDCALL(D3DDevice_Swap, 1) {
+    // deterministic scheduler, as the console's double buffering: a swap shows at the next vertical blank, and the
+    // next swap waits until that one has shown (outside the lock, which a thread running meanwhile may want)
+    if (kernel::sched::On()) {
+        constexpr uint64_t kVirtualFrame = 16666667;
+        static uint64_t shows = 0;  // virtual time the last swap shows
+        if (shows > kernel::sched::Now()) kernel::sched::SleepUntil(shows);
+        shows = (kernel::sched::Now() / kVirtualFrame + 1) * kVirtualFrame;
+    }
     if (app::kGame.present) app::kGame.present();
     app::SplashFirstFrame();
     // handed over from the previous instance: the window opens on the second frame, the first picture with
@@ -673,7 +697,8 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
     }
     Walk(Dev(kDevPush));  // reports asked for at the end of the frame
     if (g_backend) g_backend->Present(SurfaceOf(g_buffers[1]));
-    app::Pace();
+    if (!kernel::sched::On()) app::Pace();
+    det::EndFrame();
     // like the XDK, the surfaces stay put and their memory rotates: titles keep back buffer pointers and copy its data
     uint32_t last = g_buffers[g_buffer_count - 1], data = R32(last + 4), lk = R32(last + 8);
     for (uint32_t i = g_buffer_count - 1; i > 0; i--) {

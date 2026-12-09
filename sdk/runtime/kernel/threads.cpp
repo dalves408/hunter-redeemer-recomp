@@ -152,6 +152,8 @@ ThreadRef CreateThread(uint32_t stack_size, uint32_t tls_size, uint32_t system_r
 
 void StartThread(ThreadRef t) {
     Register(t);
+    // deterministic scheduler: queued for its first turn here, in its creator's order (a suspended one at its resume)
+    if (sched::On() && t->suspend.load() <= 0) sched::Admit(*t);
     Spawn([t] {
         t_current = t;
         char name[32];
@@ -163,13 +165,14 @@ void StartThread(ThreadRef t) {
             std::unique_lock<std::mutex> lock(t->apc_lock);
             t->resume_cv.wait(lock, [&] { return t->suspend.load() <= 0; });
         }
+        if (sched::On()) sched::FirstTurn();
         StartInfo si;
         {
             std::lock_guard<std::mutex> lock(g_start_lock);
             si = g_start[t.get()];
             g_start.erase(t.get());
         }
-        LOGI("thread %X starts at %08X (%08X, %08X)", t->id, si.system_routine ? si.system_routine : si.start_routine,
+        LOGR("thread %X starts at %08X (%08X, %08X)", t->id, si.system_routine ? si.system_routine : si.start_routine,
              si.start_routine, si.start_context);
         uint32_t code;
         if (si.system_routine)
@@ -179,6 +182,7 @@ void StartThread(ThreadRef t) {
         LOGI("thread %X returned %08X", t->id, code);
         MarkExited(*t, code);
         Unregister(t.get());
+        if (sched::On()) sched::Leave();
         t_current.reset();
     });
 }
@@ -189,12 +193,15 @@ void StartHostThread(const char* name, std::function<void(X86Context&)> fn) {
     SetupGuestBlocks(*t, 0x20000, 0x100);
     Bind(t, t->ethread);
     std::string n = name;
+    if (sched::On()) sched::Admit(*t);
     Spawn([t, fn, n] {
         t_current = t;
         NameHostThread(n.c_str());
         X86Context ctx;
         InitContext(*t, ctx);
+        if (sched::On()) sched::FirstTurn();
         fn(ctx);
+        if (sched::On()) sched::Leave();
         t_current.reset();
     });
 }
@@ -205,6 +212,7 @@ void ExitThread(uint32_t code) {
         LOGI("thread %X exits with %08X", t->id, code);
         MarkExited(*t, code);
         Unregister(t);
+        if (sched::On()) sched::Leave();
     }
     t_current.reset();
 #ifdef _WIN32
@@ -215,9 +223,15 @@ void ExitThread(uint32_t code) {
 }
 
 void Resume(Thread& t) {
-    std::lock_guard<std::mutex> lock(t.apc_lock);
-    if (t.suspend > 0) t.suspend--;
-    t.resume_cv.notify_all();
+    {
+        std::lock_guard<std::mutex> lock(t.apc_lock);
+        if (t.suspend > 0) t.suspend--;
+        t.resume_cv.notify_all();
+    }
+    if (sched::On() && t.suspend.load() <= 0) {
+        if (!t.sched_admitted) sched::Admit(t);
+        else sched::Ready(&t);
+    }
 }
 
 uint32_t Suspend(Thread& t) {
@@ -229,6 +243,13 @@ uint32_t Suspend(Thread& t) {
 void SuspendPoint() {
     Thread* t = Current();
     if (!t || t->suspend.load() <= 0) return;
+    if (sched::On()) {
+        while (t->suspend.load() > 0) {
+            sched::PrepareBlock();
+            sched::Block(0);
+        }
+        return;
+    }
     std::unique_lock<std::mutex> lock(t->apc_lock);
     t->resume_cv.wait(lock, [&] { return t->suspend.load() <= 0; });
 }

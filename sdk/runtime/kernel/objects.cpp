@@ -1,14 +1,21 @@
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <map>
 #include <queue>
 
 #include "kernel/kernel.h"
 
 namespace kernel {
+namespace sched {
+extern std::atomic<uint64_t> g_stat_settimer, g_stat_fire, g_stat_stale, g_stat_dpc;
+extern std::atomic<uint64_t> g_stat_wsat, g_stat_wapc, g_stat_wpoll, g_stat_wblock, g_stat_wspur;
+}
 
 struct Waiter {
     std::condition_variable cv;
+    Thread* thread = nullptr;  // deterministic scheduler: readied when signalled
+    std::vector<const Object*> pulsed;  // PulseEvent released this wait on these, though they are no longer signalled
 };
 
 namespace {
@@ -36,12 +43,18 @@ std::unordered_map<std::string, std::weak_ptr<Object>> g_names;
 
 std::mutex& DispatchLock() { return g_dispatch; }
 void SignalChanged() {
-    for (Waiter* w : g_waiters) w->cv.notify_one();
+    for (Waiter* w : g_waiters) {
+        w->cv.notify_one();
+        if (w->thread) sched::Ready(w->thread);
+    }
 }
 
 // only the threads blocked on this object; waking every waiter on each signal kept file reader threads busy
 static void Wake(Object& o) {
-    for (Waiter* w : o.waiters) w->cv.notify_one();
+    for (Waiter* w : o.waiters) {
+        w->cv.notify_one();
+        if (w->thread) sched::Ready(w->thread);
+    }
 }
 
 // a Wait's place on its objects' waiter lists while it blocks, under the dispatcher lock
@@ -208,6 +221,8 @@ static void Consume(Object& o, uint32_t me) {
 
 int64_t Now100ns() {
     using namespace std::chrono;
+    // deterministic scheduler: 2026-01-01 00:00 UTC plus the virtual clock
+    if (sched::On()) return 133797888000000000ll + int64_t(sched::Now() / 100);
     // 1601 to 1970 in 100 ns units
     auto t = duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
     return t / 100 + 116444736000000000ll;
@@ -226,19 +241,29 @@ static uint32_t WaitFor(const std::vector<ObjectRef>& objs, bool wait_all, int64
     Thread* self = Current();
     uint32_t me = Me();
     bool infinite = timeout == INT64_MAX;
-    int64_t deadline = infinite ? 0 : ToDeadline(timeout);
+    bool det = sched::On() && self;
+    int64_t deadline = infinite ? 0 : det ? sched::Deadline(timeout) : ToDeadline(timeout);
     std::unique_lock<std::mutex> lock(g_dispatch);
     Queued queued{objs};
+    if (det) queued.w.thread = self;
+    auto pulsed = [&](const ObjectRef& o) {
+        return std::find(queued.w.pulsed.begin(), queued.w.pulsed.end(), o.get()) != queued.w.pulsed.end();
+    };
     for (;;) {
         if (wait_all) {
-            bool all = std::all_of(objs.begin(), objs.end(), [&](const ObjectRef& o) { return o && Satisfied(*o, me); });
+            bool all = std::all_of(objs.begin(), objs.end(),
+                                   [&](const ObjectRef& o) { return o && (Satisfied(*o, me) || pulsed(o)); });
             if (all) {
-                for (auto& o : objs) Consume(*o, me);
+                for (auto& o : objs)
+                    if (!pulsed(o)) Consume(*o, me);
                 return kWait0;
             }
         } else {
             for (size_t i = 0; i < objs.size(); i++)
+                if (objs[i] && pulsed(objs[i])) return kWait0 + uint32_t(i);
+            for (size_t i = 0; i < objs.size(); i++)
                 if (objs[i] && Satisfied(*objs[i], me)) {
+                    if (det) sched::g_stat_wsat++;
                     Consume(*objs[i], me);
                     return kWait0 + uint32_t(i);
                 }
@@ -250,11 +275,30 @@ static uint32_t WaitFor(const std::vector<ObjectRef>& objs, bool wait_all, int64
                 pending = !self->apcs.empty();
             }
             if (pending) {
+                if (det) sched::g_stat_wapc++;
                 queued.Remove();
                 lock.unlock();
                 RunApcs(*self);
                 return kUserApc;
             }
+        }
+        if (det) {
+            // the turn goes to others until a signal or the timeout
+            // a poll (timeout reached at once) counts as a clock read: time moves and, every so often, others run
+            if (!infinite && int64_t(sched::Now()) >= deadline) {
+                sched::g_stat_wpoll++;
+                queued.Remove();
+                lock.unlock();
+                sched::ReadClock();
+                return kTimeout;
+            }
+            if (!queued.on) queued.Add();
+            sched::PrepareBlock();
+            lock.unlock();
+            sched::g_stat_wblock++;
+            sched::Block(infinite ? 0 : uint64_t(deadline));
+            lock.lock();
+            continue;
         }
         if (!infinite) {
             int64_t now = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
@@ -292,10 +336,15 @@ int32_t ResetEvent(Object& o) {
 }
 
 int32_t PulseEvent(Object& o) {
-    // waiters already blocked cannot be told apart here, so a pulse behaves like set for one pass
+    // the waits blocked on it now are released (one, for a synchronization event) and it is left not signalled; a
+    // pulse that stayed set kept a manual reset event signalled and its waiters spinning
     std::lock_guard<std::mutex> lock(g_dispatch);
     int32_t old = o.signal;
-    SetSignal(o, 1);
+    for (Waiter* w : o.waiters) {
+        w->pulsed.push_back(&o);
+        if (!o.notification) break;
+    }
+    SetSignal(o, 0);
     Wake(o);
     return old;
 }
@@ -356,6 +405,7 @@ std::mutex g_dpc_lock;
 std::condition_variable g_dpc_cv;
 std::deque<std::array<uint32_t, 3>> g_dpcs;
 bool g_dpc_thread = false;
+Thread* g_dpc_runner = nullptr;  // deterministic scheduler: the dpc thread, readied when one is queued
 
 }  // namespace
 
@@ -364,6 +414,15 @@ void RunDpcs(X86Context& ctx) {
         std::array<uint32_t, 3> d;
         {
             std::unique_lock<std::mutex> lock(g_dpc_lock);
+            if (sched::On()) {
+                g_dpc_runner = Current();
+                if (g_dpcs.empty()) {
+                    sched::PrepareBlock();
+                    lock.unlock();
+                    sched::Block(0);
+                    continue;
+                }
+            }
             g_dpc_cv.wait(lock, [] { return !g_dpcs.empty(); });
             d = g_dpcs.front();
             g_dpcs.pop_front();
@@ -385,8 +444,10 @@ void QueueDpc(uint32_t dpc, uint32_t arg1, uint32_t arg2) {
     std::lock_guard<std::mutex> lock(g_dpc_lock);
     W32(dpc + 0x14, arg1);  // KDPC.SystemArgument1 and 2
     W32(dpc + 0x18, arg2);
+    sched::g_stat_dpc++;
     g_dpcs.push_back({dpc, arg1, arg2});
     g_dpc_cv.notify_one();
+    if (g_dpc_runner) sched::Ready(g_dpc_runner);
     if (!g_dpc_thread) {
         g_dpc_thread = true;
         StartHostThread("dpc", [](X86Context& ctx) { RunDpcs(ctx); });
@@ -427,8 +488,49 @@ static void TimerLoop() {
     }
 }
 
+// deterministic scheduler: a timer is an event at its virtual deadline
+static void FireTimer(TimerEntry e) {
+    sched::g_stat_fire++;
+    {
+        std::lock_guard<std::mutex> lock(g_timer_lock);
+        auto it = g_timer_seq.find(e.timer.get());
+        if (it == g_timer_seq.end() || it->second != e.seq) {
+            sched::g_stat_stale++;
+            return;
+        }
+        if (e.period_ms <= 0) g_timer_seq.erase(it);
+    }
+    {
+        std::lock_guard<std::mutex> dl(g_dispatch);
+        SetSignal(*e.timer, 1);
+        Wake(*e.timer);
+    }
+    if (e.dpc) QueueDpc(e.dpc, uint32_t(Now100ns()), uint32_t(Now100ns() >> 32));
+    if (auto t = e.apc_thread.lock(); t && e.apc_routine)
+        QueueApc(*t, e.apc_routine, e.apc_context, uint32_t(Now100ns()), uint32_t(Now100ns() >> 32));
+    if (e.period_ms > 0) {
+        e.deadline += int64_t(e.period_ms) * 1000000;
+        sched::At(uint64_t(e.deadline), [e] { FireTimer(e); });
+    }
+}
+
 void SetTimer(ObjectRef timer, int64_t due, int32_t period_ms, uint32_t dpc, std::shared_ptr<Thread> apc_thread,
               uint32_t apc_routine, uint32_t apc_context) {
+    if (sched::On()) {
+        sched::g_stat_settimer++;
+        {
+            std::lock_guard<std::mutex> dl(g_dispatch);
+            SetSignal(*timer, 0);
+        }
+        TimerEntry e{sched::Deadline(due), 0, timer, period_ms, dpc, apc_thread, apc_routine, apc_context};
+        {
+            std::lock_guard<std::mutex> lock(g_timer_lock);
+            e.seq = g_seq++;
+            g_timer_seq[timer.get()] = e.seq;
+        }
+        sched::At(uint64_t(e.deadline), [e] { FireTimer(e); });
+        return;
+    }
     std::lock_guard<std::mutex> lock(g_timer_lock);
     if (!g_timer_thread) {
         g_timer_thread = true;

@@ -1,6 +1,7 @@
 // XAPI functions that talk to hardware: controller ports and the hard disk cache partition
 #include <chrono>
 
+#include "app/det.h"
 #include "core/input.h"
 #include "xdk/hle.h"
 #include "xdk/layout.h"
@@ -22,11 +23,18 @@ constexpr uint32_t kMemoryUnitType = SYM(XPP_MemoryUnitType);
 std::mutex g_ports_lock;
 bool g_poller = false;
 
+// deterministic frames: the controllers read at the frame's Swap
+input::Pad PadNow(int port) {
+    input::Pad p;
+    if (det::PadFor(port, p)) return p;
+    return input::Poll(port);
+}
+
 void UpdatePorts() {
     std::lock_guard<std::mutex> lock(g_ports_lock);
     uint32_t cur = 0;
     for (int p = 0; p < 4; p++)
-        if (input::Poll(p).connected) cur |= 1u << p;
+        if (PadNow(p).connected) cur |= 1u << p;
     uint32_t old = R32(kGamepadType + XDK_XPP_Current);
     if (cur != old) {
         W32(kGamepadType + XDK_XPP_Changed, R32(kGamepadType + XDK_XPP_Changed) | (cur ^ old));
@@ -65,7 +73,8 @@ HLE_STDCALL(XInitDevices, 2) {
         std::thread([] {
             for (;;) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(250));
-                UpdatePorts();
+                // deterministic frames: the controllers plugged in at the start stay for the session
+                if (!det::Enabled()) UpdatePorts();
             }
         }).detach();
     }
@@ -96,7 +105,7 @@ HLE_STDCALL(XInputGetState, 2) {
         if (it == g_handles.end()) return 6;  // ERROR_INVALID_HANDLE
         port = it->second.port;
     }
-    input::Pad p = input::Poll(int(port));
+    input::Pad p = PadNow(int(port));
     if (!p.connected) return 1167;  // ERROR_DEVICE_NOT_CONNECTED
     std::lock_guard<std::mutex> lock(g_ports_lock);
     Handle& h = g_handles[a[0]];
@@ -125,7 +134,7 @@ HLE_STDCALL(XInputGetCapabilities, 2) {
         if (it == g_handles.end()) return 6;  // ERROR_INVALID_HANDLE
         port = it->second.port;
     }
-    if (!input::Poll(int(port)).connected) return 1167;  // ERROR_DEVICE_NOT_CONNECTED
+    if (!PadNow(int(port)).connected) return 1167;  // ERROR_DEVICE_NOT_CONNECTED
     uint32_t c = a[1];
     std::memset(HostPtr(c), 0xFF, kCapsBytes);
     G<uint8_t>(c) = kSubtypeGamepad;

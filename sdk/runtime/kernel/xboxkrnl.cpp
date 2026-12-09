@@ -1,3 +1,4 @@
+#include "app/det.h"
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -73,6 +74,7 @@ void PutSystemTime(uint32_t va, uint64_t t) {
 uint64_t InterruptTime() {
     using namespace std::chrono;
     static const auto start = steady_clock::now();
+    if (sched::On()) return sched::ReadClock() / 100;
     return uint64_t(duration_cast<nanoseconds>(steady_clock::now() - start).count() / 100);
 }
 
@@ -80,9 +82,11 @@ uint64_t InterruptTime() {
 
 void SetIrql(uint8_t irql) {
     uint8_t old = Irql();
-    if (old < 2 && irql >= 2) g_dispatch.lock();
+    // the deterministic scheduler runs one thread at a time already, and a lock here could be held across a turn
+    bool lock = !sched::On();
+    if (lock && old < 2 && irql >= 2) g_dispatch.lock();
     Irql() = irql;
-    if (old >= 2 && irql < 2) g_dispatch.unlock();
+    if (lock && old >= 2 && irql < 2) g_dispatch.unlock();
 }
 
 uint8_t GetIrql() { return Irql(); }
@@ -119,9 +123,12 @@ void InitKernelData() {
         auto start = std::chrono::steady_clock::now();
         for (;;) {
             auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
-            W32(g_tick_count_va, uint32_t(ms));
-            PutSystemTime(DataAddress(120), InterruptTime());
-            PutSystemTime(DataAddress(154), uint64_t(Now100ns()));
+            // deterministic scheduler: it sets them as virtual time moves (SetGuestClocks)
+            if (!sched::On()) {
+                W32(g_tick_count_va, uint32_t(ms));
+                PutSystemTime(DataAddress(120), InterruptTime());
+                PutSystemTime(DataAddress(154), uint64_t(Now100ns()));
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
     }).detach();
@@ -234,7 +241,16 @@ KERNEL_EXPORT(125, KeQueryInterruptTime, 0) {
     return uint32_t(t);
 }
 
+// deterministic scheduler: the kernel's clocks in guest memory at virtual time ns
+void SetGuestClocks(uint64_t ns) {
+    if (!g_tick_count_va) return;
+    W32(g_tick_count_va, uint32_t(ns / 1000000));
+    PutSystemTime(DataAddress(120), ns / 100);
+    PutSystemTime(DataAddress(154), uint64_t(Now100ns()));
+}
+
 KERNEL_EXPORT(128, KeQuerySystemTime, 1) {
+    if (sched::On()) sched::ReadClock();
     W64(a[0], uint64_t(Now100ns()));
     return 0;
 }
@@ -250,7 +266,7 @@ constexpr uint64_t kPerfFrequency = 3375000;
 KERNEL_EXPORT(126, KeQueryPerformanceCounter, 0) {
     using namespace std::chrono;
     static const auto start = steady_clock::now();
-    uint64_t ns = uint64_t(duration_cast<nanoseconds>(steady_clock::now() - start).count());
+    uint64_t ns = sched::On() ? sched::ReadClock() : uint64_t(duration_cast<nanoseconds>(steady_clock::now() - start).count());
     uint64_t v = ns / 1000000000ull * kPerfFrequency + ns % 1000000000ull * kPerfFrequency / 1000000000ull;
     ctx.edx = uint32_t(v >> 32);
     return uint32_t(v);
@@ -262,6 +278,10 @@ KERNEL_EXPORT(127, KeQueryPerformanceFrequency, 0) {
 }
 
 KERNEL_EXPORT(151, KeStallExecutionProcessor, 1) {
+    if (sched::On()) {
+        sched::Advance(uint64_t(a[0]) * 1000);
+        return 0;
+    }
     auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(a[0]);
     while (std::chrono::steady_clock::now() < until) std::this_thread::yield();
     return 0;
@@ -277,6 +297,12 @@ KERNEL_EXPORT(99, KeDelayExecutionThread, 3) {
         return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
     };
     SuspendPoint();
+    if (sched::On()) {
+        if (interval == 0) sched::Yield();
+        else sched::SleepUntil(uint64_t(sched::Deadline(interval)));
+        if (alertable && t && RunApcs(*t)) return kUserApc;
+        return kSuccess;
+    }
     if (interval == 0) {
         std::this_thread::yield();
         return kSuccess;
@@ -853,6 +879,10 @@ KERNEL_EXPORT(92, KeAlertResumeThread, 1) { return kimpl_KeResumeThread(ctx, a);
 
 KERNEL_EXPORT(238, NtYieldExecution, 0) {
     SuspendPoint();
+    if (sched::On()) {
+        sched::Yield();
+        return kSuccess;
+    }
     std::this_thread::yield();
     return kSuccess;
 }
