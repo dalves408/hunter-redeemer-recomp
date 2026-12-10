@@ -74,6 +74,9 @@ WelcomeLabel2=This installs the PC recompilation of Hunter: The Reckoning - Rede
 
 [Files]
 Source: "{#BuildDir}\{#GameExe}"; DestDir: "{app}"; Flags: ignoreversion
+; Microsoft's HLSL compiler under a name of the game's own (sdk/runtime/gpu/hlsl.h): Proton's d3dcompiler_47 cannot
+; build the game's shaders (a black screen with sound)
+Source: "{#BuildDir}\hr_d3dcompiler_47.dll"; DestDir: "{app}"; Flags: ignoreversion
 ; the settings outside the game, the same as its F1 menu
 Source: "{#BuildDir}\{#ConfigExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\resources\hunter_redeemer.ico"; DestDir: "{app}"; Flags: ignoreversion

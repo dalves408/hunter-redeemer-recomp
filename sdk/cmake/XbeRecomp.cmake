@@ -113,7 +113,17 @@ function(add_xbe_image target xbe config partitions game_dir)
     target_include_directories(${target} SYSTEM PRIVATE ${imgui_SOURCE_DIR} ${CMAKE_BINARY_DIR}/generated ${XBE_SDK_DIR}/external)
     target_compile_options(${target} PRIVATE -fno-strict-aliasing)
     target_compile_definitions(${target} PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS XBE_STATIC_GAME_CODE)
-    target_link_libraries(${target} PRIVATE tomlplusplus::tomlplusplus $<LINK_ONLY:SDL3::SDL3-static> d3d11 dxgi dxguid d3dcompiler xaudio2 ole32 windowscodecs dbghelp winmm dwmapi ws2_32)
+    target_link_libraries(${target} PRIVATE tomlplusplus::tomlplusplus $<LINK_ONLY:SDL3::SDL3-static> d3d11 dxgi dxguid xaudio2 ole32 windowscodecs dbghelp winmm dwmapi ws2_32)
     # /opt:noicf: every recompiled function keeps an address of its own (the guest address table maps to them)
     target_link_options(${target} PRIVATE -fuse-ld=lld -g -Wl,/opt:noicf)
+    # Microsoft's HLSL compiler (Windows SDK redistributable) beside the game under a name of its own, which the game
+    # loads first (gpu/hlsl.h): Wine's d3dcompiler_47 cannot build the game's shaders
+    set(pf86 "ProgramFiles(x86)")
+    find_file(XBE_D3DCOMPILER d3dcompiler_47.dll PATHS "$ENV{${pf86}}/Windows Kits/10/Redist/D3D/x64" NO_DEFAULT_PATH)
+    if(XBE_D3DCOMPILER)
+        add_custom_command(TARGET ${target} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                           ${XBE_D3DCOMPILER} $<TARGET_FILE_DIR:${target}>/hr_d3dcompiler_47.dll)
+    else()
+        message(WARNING "d3dcompiler_47.dll not found in the Windows SDK's Redist\\D3D\\x64; Proton players need it")
+    endif()
 endfunction()

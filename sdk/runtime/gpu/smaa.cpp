@@ -22,6 +22,7 @@
 #include <thread>
 
 #include "gpu/smaa.h"
+#include "gpu/hlsl.h"
 
 #include "core/log.h"
 #include "smaa/Textures/AreaTex.h"
@@ -134,8 +135,8 @@ void Compile() {
         for (int stage = 0; stage < 2 && ok; stage++) {
             ComPtr<ID3DBlob> code, err;
             const char* entry = stage ? kPsEntry[i] : kVsEntry[i];
-            HRESULT hr = D3DCompile(src.data(), src.size(), "SMAA.hlsl", nullptr, nullptr, entry,
-                                    stage ? "ps_5_0" : "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &err);
+            HRESULT hr = hlsl::Compile(src.data(), src.size(), "SMAA.hlsl", entry,
+                                    stage ? "ps_5_0" : "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, &code, &err);
             if (FAILED(hr)) {
                 LOGE("smaa: %s did not compile: %s", entry, err ? static_cast<const char*>(err->GetBufferPointer()) : "?");
                 ok = false;

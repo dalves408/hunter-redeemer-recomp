@@ -10,7 +10,8 @@ An unofficial native Windows port of the original Xbox game *Hunter: The Reckoni
 
 ## Features
 
-- Runs natively on Windows 10 and 11 (64-bit): one executable, nothing to install beside it, nothing compiled on your PC
+- Runs natively on Windows 10 and 11 (64-bit): one executable and its shader compiler, nothing to install, nothing
+  compiled on your PC
 - **Render scale** 1x (the Xbox's 480 lines) to 5x, SMAA Ultra anti-aliasing, anisotropic filtering
 - **True widescreen** (16:9, 16:10, 21:9): gameplay drawn wide with the game's own cameras widened, the HUD kept in
   shape; the main menu filled edge to edge; movies and menus framed without stretching
@@ -40,6 +41,9 @@ Or add it to [Recomp Launcher](https://recomplauncher.com) with the `HunterRedee
 Without Setup: unzip `HunterRedeemer-v<version>-Windows-x64.zip` into a folder you can write to, put your disc image
 (`.iso` or `.xiso`, any name) beside `HunterRedeemer.exe`, and start it. With no copy found, the game asks for your
 disc image or game folder and remembers it (`game_path.txt`). The hi-res textures need the texture Setup.
+
+Linux and Steam Deck: add `HunterRedeemer.exe` to Steam as a non-Steam game and run it with Proton; no protontricks
+or launch options are needed. A native Linux version is planned.
 
 ## Online play
 

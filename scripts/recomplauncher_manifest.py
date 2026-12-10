@@ -4,8 +4,8 @@
     python -I scripts/recomplauncher_manifest.py --json-only            # print the manifest
 
 Writes <build>/recomplauncher.json (the installer ships it too) and
-<out>/HunterRedeemer-v<version><suffix>-Windows-x64.zip (+ .sha256) holding the game, hunter_import.exe, the icon
-and recomplauncher.json. See https://recomplauncher.com/sdk; the manifest follows
+<out>/HunterRedeemer-v<version><suffix>-Windows-x64.zip (+ .sha256) holding the game, its HLSL compiler,
+hunter_import.exe, the icon and recomplauncher.json. See https://recomplauncher.com/sdk; the manifest follows
 https://recomplauncher.com/schema/recomplauncher.json (inputs, not the deprecated top-level game).
 
 Start:    HunterRedeemer.exe (one executable: the recompiled code and the C runtime are linked in).
@@ -22,6 +22,7 @@ import zipfile
 from pathlib import Path
 
 PROGRAM = 'HunterRedeemer.exe'
+COMPILER = 'hr_d3dcompiler_47.dll'
 IMPORTER = 'hunter_import.exe'
 ICON = 'hunter_redeemer.ico'
 TITLE_ID = '5655002d'
@@ -142,6 +143,9 @@ def main():
         package.write(args.build / PROGRAM, PROGRAM)
         package.write(args.importer, IMPORTER)
         package.write(here / 'resources' / ICON, ICON)
+        # Microsoft's HLSL compiler under a name of the game's own (sdk/runtime/gpu/hlsl.h): Proton's d3dcompiler_47
+        # cannot build the game's shaders (a black screen with sound)
+        package.write(args.build / COMPILER, COMPILER)
         # the shader keys: the game builds their shaders at its first start, so no scene stalls compiling them
         if (here / 'installer' / 'shader_keys.bin').exists():  # kept out of git: it holds the game's shader programs
             package.write(here / 'installer' / 'shader_keys.bin', 'shader_keys.bin')

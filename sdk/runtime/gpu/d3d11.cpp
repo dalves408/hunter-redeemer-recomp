@@ -38,6 +38,7 @@
 #include "gpu/ext.h"
 #include "gpu/shaders.h"
 #include "gpu/smaa.h"
+#include "gpu/hlsl.h"
 #include "gpu/texture.h"
 #include "gpu/texturedumper.h"
 #include "gpu/vertex.h"
@@ -712,6 +713,12 @@ private:
     FILE* keys_out_ = nullptr;
     void RecordKey(uint8_t kind, const void* data, size_t size);
     void StartShaderBuild();
+    // under Wine every shader in shaders.cache is created once at startup, on an idle thread: DXVK turns a shader into
+    // Vulkan code when it is created, which otherwise stalls the frame that first draws with it (Proton players saw
+    // cutscenes fall behind their sound and fights hitch on each new effect)
+    std::vector<ComPtr<ID3D11DeviceChild>> warm_;
+    std::atomic<bool> device_ready_{false};  // StartShaderBuild runs before CreateDevice
+    void WarmShaders();
     std::unordered_map<uint64_t, uint64_t> shader_src_;  // vertex and pixel program keys to source hash
     std::unordered_map<uint64_t, ComPtr<ID3D11VertexShader>> vs_;
     std::unordered_map<uint64_t, ComPtr<ID3D11PixelShader>> ps_;
@@ -810,6 +817,7 @@ bool D3D11Backend::Init(uint32_t width, uint32_t height) {
     guest_h_ = height;
     HWND hwnd = static_cast<HWND>(app::Window());
     if (!CreateDevice()) return false;
+    device_ready_ = true;
     if (!CreateSwapChain(hwnd)) return false;
     CreateBackBufferView();
     CreateFixedObjects();
@@ -1220,7 +1228,10 @@ void D3D11Backend::StartShaderBuild() {
         }
     }
     LOGR("shaders: %zu keys (%zu shipped, %d more from this PC)", all.size(), shipped.size(), extra);
-    if (all.empty()) return;
+    if (all.empty()) {
+        WarmShaders();
+        return;
+    }
     g_build_running = true;
     std::thread([this, all = std::move(all)]() mutable {
         auto t0 = std::chrono::steady_clock::now();
@@ -1248,6 +1259,7 @@ void D3D11Backend::StartShaderBuild() {
              g_build_wait ? ", the game waits" : "");
         if (!n) {
             g_build_running = false;
+            WarmShaders();
             return;
         }
         auto next = std::make_shared<std::atomic<int>>(0);
@@ -1263,8 +1275,8 @@ void D3D11Backend::StartShaderBuild() {
                         have = disk_.count(j.hash) || blobs_.count(j.hash);  // the game got there first
                     }
                     ComPtr<ID3DBlob> code, err;
-                    if (!have && SUCCEEDED(D3DCompile(j.src.data(), j.src.size(), nullptr, nullptr, nullptr, "main",
-                                                      j.profile, D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &code, &err))) {
+                    if (!have && SUCCEEDED(hlsl::Compile(j.src.data(), j.src.size(), nullptr, "main",
+                                                      j.profile, D3DCOMPILE_OPTIMIZATION_LEVEL1, &code, &err))) {
                         std::lock_guard lock(cache_mu_);
                         auto* p = static_cast<const uint8_t*>(code->GetBufferPointer());
                         disk_[j.hash].assign(p, p + code->GetBufferSize());
@@ -1276,9 +1288,74 @@ void D3D11Backend::StartShaderBuild() {
                     g_build_running = false;
                     double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
                     LOGR("shaders: built %d in %.1f s", n, s);
+                    WarmShaders();
                 }
             }).detach();
         }
+    }).detach();
+}
+
+// the program type of compiled code: 0 pixel, 1 vertex, 2 geometry (the version token that starts its SHEX or SHDR
+// chunk), -1 when it is not DXBC
+static int ShaderType(const std::vector<uint8_t>& c) {
+    auto u32 = [&](size_t at) {
+        uint32_t v;
+        std::memcpy(&v, c.data() + at, 4);
+        return v;
+    };
+    if (c.size() < 32 || std::memcmp(c.data(), "DXBC", 4)) return -1;
+    uint32_t chunks = u32(28);
+    for (uint32_t i = 0; i < chunks && 32 + 4 * size_t(i) + 4 <= c.size(); i++) {
+        size_t at = u32(32 + 4 * size_t(i));
+        if (at + 12 > c.size()) continue;
+        if (!std::memcmp(c.data() + at, "SHEX", 4) || !std::memcmp(c.data() + at, "SHDR", 4))
+            return int(u32(at + 8) >> 16);
+    }
+    return -1;
+}
+
+void D3D11Backend::WarmShaders() {
+    // XBE_WARM_SHADERS=1 does it on Windows too, to test it
+    if (!hlsl::UnderWine() && !GetEnvironmentVariableW(L"XBE_WARM_SHADERS", nullptr, 0)) return;
+    std::vector<std::vector<uint8_t>> codes;
+    {
+        std::lock_guard lock(cache_mu_);
+        codes.reserve(disk_.size());
+        for (auto& [hash, code] : disk_) codes.push_back(code);
+    }
+    std::thread([this, codes = std::move(codes)] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
+        while (!device_ready_) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        auto t0 = std::chrono::steady_clock::now();
+        std::vector<ComPtr<ID3D11DeviceChild>> made;
+        made.reserve(codes.size());
+        for (const auto& c : codes) {
+            ComPtr<ID3D11DeviceChild> obj;
+            switch (ShaderType(c)) {
+            case 0: {
+                ComPtr<ID3D11PixelShader> ps;
+                if (SUCCEEDED(dev_->CreatePixelShader(c.data(), c.size(), nullptr, &ps))) obj = ps;
+                break;
+            }
+            case 1: {
+                ComPtr<ID3D11VertexShader> vs;
+                if (SUCCEEDED(dev_->CreateVertexShader(c.data(), c.size(), nullptr, &vs))) obj = vs;
+                break;
+            }
+            case 2: {
+                ComPtr<ID3D11GeometryShader> gs;
+                if (SUCCEEDED(dev_->CreateGeometryShader(c.data(), c.size(), nullptr, &gs))) obj = gs;
+                break;
+            }
+            default:
+                break;
+            }
+            if (obj) made.push_back(std::move(obj));
+        }
+        double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        LOGR("shaders: %zu of %zu created ahead in %.1f s", made.size(), codes.size(), s);
+        std::lock_guard lock(cache_mu_);
+        warm_ = std::move(made);
     }).detach();
 }
 
@@ -1339,7 +1416,7 @@ ID3DBlob* D3D11Backend::Compile(const std::string& src, const char* entry, const
         std::lock_guard lock(cache_mu_);
         if (auto d = disk_.find(hash); d != disk_.end()) {
             ComPtr<ID3DBlob> cached;
-            if (SUCCEEDED(D3DCreateBlob(d->second.size(), &cached))) {
+            if (SUCCEEDED(hlsl::CreateBlob(d->second.size(), &cached))) {
                 std::memcpy(cached->GetBufferPointer(), d->second.data(), d->second.size());
                 disk_.erase(d);
                 blobs_[hash] = cached;
@@ -1351,8 +1428,8 @@ ID3DBlob* D3D11Backend::Compile(const std::string& src, const char* entry, const
     ComPtr<ID3DBlob> err;
     PerfScope perf_compile{g_perf.compile};
     g_perf.shaders++;
-    HRESULT hr = D3DCompile(src.data(), src.size(), nullptr, nullptr, nullptr, entry, profile,
-                            D3DCOMPILE_OPTIMIZATION_LEVEL1, 0, &code, &err);
+    HRESULT hr = hlsl::Compile(src.data(), src.size(), nullptr, entry, profile,
+                            D3DCOMPILE_OPTIMIZATION_LEVEL1, &code, &err);
     if (FAILED(hr)) {
         LOGE("d3d11: %s compile failed: %s", profile, err ? static_cast<const char*>(err->GetBufferPointer()) : "?");
         LOGE("%s", src.c_str());
