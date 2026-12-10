@@ -4,8 +4,10 @@
 // as it does for a pad, and the left mouse button (the right trigger) fires.
 //
 // The mouse aims while it is in use: moved in the last two seconds, or a mouse button held. A pad's right stick or
-// the arrow keys pushed take over, and leaving the mouse alone gives the facing back to the run direction. Gameplay
-// shows a crosshair cursor over the game window.
+// the arrow keys pushed take over, and leaving the mouse alone gives the facing back to the run direction.
+//
+// The cursor is the game's own: a red reticle over gameplay, a red pointer elsewhere (made here at the window's
+// DPI).
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -14,16 +16,24 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
+#include <vector>
 
 #include "app/app.h"
 #include "core/input.h"
+#include "core/log.h"
 #include "kernel/kernel.h"
+#include "imgui.h"
 
 namespace hunter {  // src/game/hooks.cpp
 uint32_t PlayerObject();  // the player updated in the last moment, else 0; its world position at +0x38
 uint32_t ViewCamera();    // the 3D view's camera: frustum at +0x3C, view matrix at +0x80
 }  // namespace hunter
+
+namespace overlay {  // src/common/overlay.cpp
+bool MenuOpen();
+}  // namespace overlay
 
 namespace mouseaim {
 
@@ -81,43 +91,168 @@ struct Camera {
     }
 };
 
-// the cursor in clip space of the game's 4:3 frame, shown centred in the window with bars; false when off it
-bool Cursor(HWND hwnd, float& x, float& y, bool& moved, bool& test) {
-    static POINT last{};
-    moved = test = false;
+// the game's 4:3 frame in the window's client area, centred with bars
+bool Frame(HWND hwnd, float& ox, float& oy, float& vw, float& vh) {
+    RECT rc;
+    if (!GetClientRect(hwnd, &rc)) return false;
+    float w = float(rc.right), h = float(rc.bottom);
+    if (w < 1 || h < 1) return false;
+    vw = std::min(w, h * 4 / 3), vh = vw * 3 / 4;
+    ox = (w - vw) / 2, oy = (h - vh) / 2;
+    return true;
+}
+
+// the cursor in clip space of the game's 4:3 frame; false when off it
+bool CursorClip(HWND hwnd, float& x, float& y, bool& test) {
+    test = false;
     if (NowMs() - g_test_at.load() < 200) {
         uint64_t q = g_test.load();
         x = float(q & 0xFFFF) / 65535.0f * 2 - 1;
         y = 1 - float((q >> 16) & 0xFFFF) / 65535.0f * 2;
-        moved = test = true;
+        test = true;
         return true;
     }
     POINT p;
-    RECT rc;
-    if (!GetCursorPos(&p) || !ScreenToClient(hwnd, &p) || !GetClientRect(hwnd, &rc)) return false;
-    if (p.x != last.x || p.y != last.y) moved = true;
-    last = p;
-    float w = float(rc.right), h = float(rc.bottom);
-    if (w < 1 || h < 1) return false;
-    float vw = std::min(w, h * 4 / 3), vh = vw * 3 / 4;
-    float fx = (float(p.x) - (w - vw) / 2) / vw, fy = (float(p.y) - (h - vh) / 2) / vh;
+    float ox, oy, vw, vh;
+    if (!GetCursorPos(&p) || !ScreenToClient(hwnd, &p) || !Frame(hwnd, ox, oy, vw, vh)) return false;
+    float fx = (float(p.x) - ox) / vw, fy = (float(p.y) - oy) / vh;
     if (fx < 0 || fx > 1 || fy < 0 || fy > 1) return false;
     x = fx * 2 - 1;
     y = 1 - fy * 2;
     return true;
 }
 
-// a crosshair over the game in gameplay, the arrow elsewhere
-void SetCrosshair(HWND hwnd, bool on) {
-    static int shown = -1;
-    if (shown == int(on)) return;
-    shown = int(on);
-    HCURSOR c = LoadCursorW(nullptr, on ? IDC_CROSS : IDC_ARROW);
-    SetClassLongPtrW(hwnd, GCLP_HCURSOR, LONG_PTR(c));
-    POINT p;
-    RECT rc;
-    if (GetCursorPos(&p) && ScreenToClient(hwnd, &p) && GetClientRect(hwnd, &rc) && PtInRect(&rc, p)) SetCursor(c);
+// the same, and whether the mouse moved since the last call (the pad poll's own)
+bool Cursor(HWND hwnd, float& x, float& y, bool& moved, bool& test) {
+    static POINT last{};
+    POINT p{};
+    GetCursorPos(&p);
+    moved = p.x != last.x || p.y != last.y;
+    last = p;
+    bool ok = CursorClip(hwnd, x, y, test);
+    if (test) moved = true;
+    return ok;
 }
+
+// --- the cursors ----------------------------------------------------------------------------------------------------
+
+struct Rgba {
+    float r, g, b, a;
+};
+
+// a cursor drawn from a signed-distance shape: each pixel's colour from 4x4 samples; hot spot in pixels
+template <typename F>
+HCURSOR MakeCursor(int size, int hx, int hy, F&& shade) {
+    std::vector<uint32_t> px(size_t(size) * size);
+    for (int y = 0; y < size; y++)
+        for (int x = 0; x < size; x++) {
+            float r = 0, g = 0, b = 0, a = 0;
+            for (int sy = 0; sy < 4; sy++)
+                for (int sx = 0; sx < 4; sx++) {
+                    Rgba c = shade((x + (sx + 0.5f) / 4) / size, (y + (sy + 0.5f) / 4) / size);
+                    r += c.r * c.a, g += c.g * c.a, b += c.b * c.a, a += c.a;
+                }
+            if (a <= 0) continue;
+            auto ch = [&](float v) { return uint32_t(std::clamp(v / a * 255.0f + 0.5f, 0.0f, 255.0f)); };
+            px[size_t(y) * size + x] = (ch(a / 16 * a) << 24) | (ch(r) << 16) | (ch(g) << 8) | ch(b);
+        }
+    BITMAPV5HEADER bh{};
+    bh.bV5Size = sizeof(bh);
+    bh.bV5Width = size;
+    bh.bV5Height = -size;
+    bh.bV5Planes = 1;
+    bh.bV5BitCount = 32;
+    bh.bV5Compression = BI_BITFIELDS;
+    bh.bV5RedMask = 0x00FF0000, bh.bV5GreenMask = 0x0000FF00, bh.bV5BlueMask = 0x000000FF, bh.bV5AlphaMask = 0xFF000000;
+    void* bits = nullptr;
+    HDC dc = GetDC(nullptr);
+    HBITMAP color = CreateDIBSection(dc, reinterpret_cast<BITMAPINFO*>(&bh), DIB_RGB_COLORS, &bits, nullptr, 0);
+    ReleaseDC(nullptr, dc);
+    if (!color || !bits) return nullptr;
+    std::memcpy(bits, px.data(), px.size() * 4);
+    std::vector<uint8_t> zeros(size_t((size + 15) / 16 * 2) * size, 0);
+    HBITMAP mask = CreateBitmap(size, size, 1, 1, zeros.data());
+    ICONINFO ii{FALSE, DWORD(hx), DWORD(hy), mask, color};
+    HCURSOR c = HCURSOR(CreateIconIndirect(&ii));
+    DeleteObject(mask);
+    DeleteObject(color);
+    return c;
+}
+
+float Seg(float px, float py, float ax, float ay, float bx, float by) {  // distance to a segment
+    float vx = bx - ax, vy = by - ay, wx = px - ax, wy = py - ay;
+    float t = std::clamp((wx * vx + wy * vy) / (vx * vx + vy * vy), 0.0f, 1.0f);
+    return std::hypot(wx - vx * t, wy - vy * t);
+}
+
+// signed distance to a polygon, negative inside
+float Poly(float px, float py, const float (*v)[2], int n) {
+    float d = 1e9f;
+    bool in = false;
+    for (int i = 0, j = n - 1; i < n; j = i++) {
+        d = std::min(d, Seg(px, py, v[j][0], v[j][1], v[i][0], v[i][1]));
+        if ((v[i][1] > py) != (v[j][1] > py) && px < (v[j][0] - v[i][0]) * (py - v[i][1]) / (v[j][1] - v[i][1]) + v[i][0])
+            in = !in;
+    }
+    return in ? -d : d;
+}
+
+constexpr Rgba kNone{0, 0, 0, 0}, kInk{0.03f, 0.02f, 0.04f, 0.9f};
+constexpr Rgba kRed{0.86f, 0.10f, 0.12f, 1}, kRedHi{1.0f, 0.36f, 0.30f, 1};
+
+// the reticle: the Hunter mark's ring and cross in the Hunter red, a bright heart, a dark rim to read on any ground
+HCURSOR MakeReticle(int size) {
+    float rim = 1.6f / size;
+    return MakeCursor(size, size / 2, size / 2, [&](float x, float y) {
+        float dx = x - 0.5f, dy = y - 0.5f, l = std::hypot(dx, dy);
+        float ring = std::fabs(l - 0.33f) - 0.035f;
+        float cross = std::min(std::min(Seg(x, y, 0.5f, 0.04f, 0.5f, 0.30f), Seg(x, y, 0.5f, 0.70f, 0.5f, 0.96f)),
+                               std::min(Seg(x, y, 0.04f, 0.5f, 0.30f, 0.5f), Seg(x, y, 0.70f, 0.5f, 0.96f, 0.5f))) - 0.03f;
+        float dot = l - 0.07f;
+        float mark = std::min(ring, cross);
+        if (dot < 0) return kRedHi;
+        if (mark < 0) return kRed;
+        if (std::min(mark, dot) < rim) return kInk;
+        return kNone;
+    });
+}
+
+// the pointer: an arrow in the Hunter red, edged in a brighter red, with a dark rim
+HCURSOR MakePointer(int size) {
+    static const float kArrow[][2] = {{0.06f, 0.04f}, {0.06f, 0.80f}, {0.25f, 0.63f}, {0.40f, 0.94f}, {0.53f, 0.88f},
+                                      {0.38f, 0.58f}, {0.62f, 0.58f}};
+    float edge = 1.4f / size, rim = 2.6f / size;
+    return MakeCursor(size, int(0.06f * size), int(0.04f * size), [&](float x, float y) {
+        float d = Poly(x, y, kArrow, 7);
+        if (d < -edge) {
+            float t = std::clamp(y / 0.9f, 0.0f, 1.0f);  // red at the tip, darker below
+            return Rgba{0.84f - 0.35f * t, 0.13f - 0.06f * t, 0.15f - 0.06f * t, 1};
+        }
+        if (d < 0) return kRedHi;
+        if (d < rim - edge) return kInk;
+        return kNone;
+    });
+}
+
+HCURSOR g_reticle = nullptr, g_pointer = nullptr;
+
+HCURSOR Want() {
+    if (!g_pointer) {
+        HWND hwnd = static_cast<HWND>(app::Window());
+        UINT dpi = hwnd ? GetDpiForWindow(hwnd) : 96;
+        RECT rc{};
+        if (hwnd) GetClientRect(hwnd, &rc);
+        // as the system's at the window's DPI, and at least a 40th of the window's height (a big screen at 100%)
+        int size = std::max({32, MulDiv(32, int(dpi ? dpi : 96), 96), int(rc.bottom) / 40});
+        g_reticle = MakeReticle(size);
+        g_pointer = MakePointer(size);
+        if (!g_reticle) g_reticle = LoadCursorW(nullptr, IDC_CROSS);
+        if (!g_pointer) g_pointer = LoadCursorW(nullptr, IDC_ARROW);
+    }
+    return app::g_gameplay.load() && !overlay::MenuOpen() ? g_reticle : g_pointer;
+}
+
+constexpr UINT kCursorChanged = WM_APP + 60;  // the pad poll saw gameplay start or end: the window thread sets it
 
 }  // namespace
 
@@ -133,11 +268,16 @@ void Apply(int port, input::Pad& p) {
     if (!hwnd) return;
     bool gameplay = app::g_gameplay.load();
     bool focused = GetForegroundWindow() == hwnd;
-    SetCrosshair(hwnd, gameplay);
-    if (!gameplay) return;
+    static int cursor_for = -1;
+    if (cursor_for != int(gameplay)) {
+        cursor_for = int(gameplay);
+        PostMessageW(hwnd, kCursorChanged, 0, 0);
+    }
     float cx, cy;
     bool moved, test;
-    if (!Cursor(hwnd, cx, cy, moved, test) || (!focused && !test)) return;
+    bool on_frame = Cursor(hwnd, cx, cy, moved, test);
+    if (!gameplay) return;
+    if (!on_frame || (!focused && !test)) return;
     static int64_t last_move = 0;
     int64_t now = NowMs();
     if (moved) last_move = now;
@@ -169,6 +309,36 @@ void Apply(int port, input::Pad& p) {
     float l = std::hypot(a, b);
     p.rx = int16_t(std::lround(a / l * 32767.0f));
     p.ry = int16_t(std::lround(b / l * 32767.0f));
+}
+
+void RefreshCursor(void* hwnd);
+
+// GameInfo::window: the game sets the cursor, not ImGui
+void Window(void*) { ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange; }
+
+// window messages before the menus: the cursor
+bool Message(void* hwnd, uint32_t msg, uintptr_t, intptr_t lp, intptr_t* result) {
+    HWND h = static_cast<HWND>(hwnd);
+    if (msg == WM_SETCURSOR && LOWORD(lp) == HTCLIENT) {
+        SetCursor(Want());
+        *result = TRUE;
+        return true;
+    }
+    if (msg == kCursorChanged) {
+        RefreshCursor(h);
+        *result = 0;
+        return true;
+    }
+    return false;
+}
+
+// the cursor for now, if it is over the window (window thread: after a menu opens or closes)
+void RefreshCursor(void* hwnd) {
+    HWND h = static_cast<HWND>(hwnd);
+    POINT p;
+    RECT rc;
+    if (h && GetCursorPos(&p) && WindowFromPoint(p) == h && ScreenToClient(h, &p) && GetClientRect(h, &rc) && PtInRect(&rc, p))
+        SetCursor(Want());
 }
 
 }  // namespace mouseaim

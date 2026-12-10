@@ -15,11 +15,15 @@ An unofficial native Windows port of the original Xbox game *Hunter: The Reckoni
 - **True widescreen** (16:9, 16:10, 21:9): gameplay drawn wide with the game's own cameras widened, the HUD kept in
   shape; the main menu filled edge to edge; movies and menus framed without stretching
 - **Frame rate** 30, 60, screen refresh or uncapped; VSync; fullscreen or a movable window (F11 or Alt+Enter)
-- Gamepads through SDL3 (Xbox, PlayStation, Switch; hot plug, rumble), or keyboard and mouse
+- Gamepads through SDL3 (Xbox, PlayStation, Switch; hot plug, rumble), or keyboard and mouse (aim at the cursor; a red crosshair in play)
+- **Online play** for up to 4 players on up to 4 PCs (lockstep, as on one Xbox): a lobby with chat (keyboard, a
+  pad's letter wheel, or your phone), couch players on each PC, everyone plays on the host's saves
+- The game's **Xbox Live costume packs** load from `hdd\E\TDATA`, and new ones can be made (`docs/DLC.md`,
+  `docs/MODELS.md`: Blender import and export of the hunters)
 - In-game **F1** settings and **Config.exe** outside the game, in the look of the game's own menus
 - Shaders built ahead of play, so no scene stutters compiling them
-- An optional **4x hi-res texture pack** (BC7), upscaled from the game's own textures with their alpha, gradients and
-  colours kept, and text kept crisp
+- An optional **hi-res texture pack** (BC7): the game's textures upscaled 4x with their alpha, gradients and colours
+  kept and text kept crisp; the hunters, monsters and props repainted at 8x
 
 ## Installing
 
@@ -27,11 +31,32 @@ An unofficial native Windows port of the original Xbox game *Hunter: The Reckoni
 2. Pick a folder you can write to (the default is `C:\Games\Hunter Redeemer`; not Program Files: the game keeps its
    saves and settings beside itself).
 3. Point Setup at your disc image or game folder. It checks `default.xbe` and every file, then copies them.
-4. Optional: tick **Install the hi-res texture pack** (about 710 MB download). Later, the
+4. Optional: tick **Install the hi-res texture pack** (about 1.7 GB download). Later, the
    `HunterRedeemer-HiRes-Textures-<n>-Setup.exe` adds it to an installed game. Either one uses `texture-01.bin`
    from beside it instead of downloading, when it is there.
 
 Or add it to [Recomp Launcher](https://recomplauncher.com) with the `HunterRedeemer-v<version>-Windows-x64.zip`.
+
+Without Setup: unzip `HunterRedeemer-v<version>-Windows-x64.zip` into a folder you can write to, put your disc image
+(`.iso` or `.xiso`, any name) beside `HunterRedeemer.exe`, and start it. With no copy found, the game asks for your
+disc image or game folder and remembers it (`game_path.txt`). The hi-res textures need the texture Setup.
+
+## Online play
+
+Press **F1** and open the **ONLINE** tab.
+
+- **Host:** set your name and how many players sit at this PC (controllers 1 to 4), then **OPEN LOBBY**. Give your
+  friends the address shown under *Your address*. When everyone is in, **START GAME**.
+- **Join:** choose *Join a friend*, type the host's address (or **Search for host** on your network or
+  Tailscale), then **JOIN LOBBY**.
+- Everyone needs the same version of the game and the same port (UDP 47620 by default). If the *Windows Firewall*
+  row says the game is blocked, choose it and press Enter. Over the internet the host forwards the port on their
+  router, or everyone joins one [Tailscale](https://tailscale.com) network.
+- Chat with Enter on the message box, a pad's letter wheel (A), or your phone (**PHONE** shows a QR code). The chat
+  stays open in the game from the ONLINE tab, and the online game does not pause.
+- Guests play on a copy of the host's saves; their own saves are never touched.
+
+Tested with four PCs (two on a home network, two over Tailscale): every frame matched on all four.
 
 ## Technical details
 
@@ -48,8 +73,8 @@ Or add it to [Recomp Launcher](https://recomplauncher.com) with the `HunterRedee
 
 ## Status
 
-**Playable into the first level**: intro movies, main menu, character select and in-game play with keyboard or
-gamepad. See [docs/STATUS.md](docs/STATUS.md) for what was verified, what was fixed and what is next.
+**1.0**: intro movies, menus, character select and play with keyboard, mouse or gamepad, online play
+for 4 and the costume packs. See [docs/STATUS.md](docs/STATUS.md) for what was verified, what was fixed and what is next.
 
 ## Shipping
 
@@ -124,7 +149,8 @@ Page Up/Down or the triggers switch them):
   pack is installed).
 - **CONTROLS**: keyboard and mouse on or off, vibration, and the key list.
 
-The game pauses and goes quiet while a menu is open; changes apply at once and are saved. **Config.exe** shows the
+The menus also take the mouse: point to choose, click a row or its < > arrows, click the tabs, the wheel moves up
+and down and the right button closes. The game pauses and goes quiet while a menu is open; changes apply at once and are saved. **Config.exe** shows the
 same settings outside the game (keyboard or mouse) and starts the game with PLAY. `XBE_MENU_SHOT=<dir>` saves
 each drawn menu as a BMP there, for checking the menus without a screen capture.
 

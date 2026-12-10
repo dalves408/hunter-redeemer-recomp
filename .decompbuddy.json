@@ -1,0 +1,5 @@
+{
+  "title": "Hunter: The Reckoning - Redeemer (native Windows port)",
+  "description": "An unofficial native Windows port of the 2003 Xbox game, recompiled from its default.xbe. Direct3D 11, render scale up to 5x, true widescreen, SMAA, gamepads or keyboard and mouse, online play for up to 4 players, the Xbox Live costume packs, and an optional hi-res texture pack. You need your own copy of the game (the Xbox disc, USA).",
+  "install_notes": "Easiest: run HunterRedeemer-Setup and point it at your disc image (.iso or .xiso) or the folder with the game's files; it checks every file and can add the hi-res texture pack. Without Setup: unzip the Windows-x64 zip, put your disc image next to HunterRedeemer.exe (any name), and start it. If no copy is found, the game asks you to pick your disc image or game folder and remembers it. Press F1 in the game for settings and online play."
+}

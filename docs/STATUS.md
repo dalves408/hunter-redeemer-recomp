@@ -1,8 +1,28 @@
 # Status and handoff
 
-Last updated 2026-11-29.
+Last updated 2026-12-09 (1.0).
 
-## Where it stands
+## 1.0 (2026-12-09)
+
+Since the first-level milestone below:
+
+- **Online play** (`sdk/runtime/app/netplay.cpp`, `sdk/runtime/app/lobby.cpp`, `src/common/phone_chat.cpp`, `src/common/overlay.cpp`): NHL Hitz Pro's
+  4-player lockstep on the deterministic scheduler (`HR_DET`). The F1 ONLINE tab hosts or joins a lobby with chat
+  (keyboard, pad letter wheel, phone), restarts both games into the online one, and the guests play on a copy of the
+  host's saves. Tested 2026-12-09 on four PCs (two on the LAN, two over Tailscale): the lobby, the saves, in-game
+  chat, a guest leaving and the waiting screen; every frame's state hash matched on all four. That test found and
+  fixed a guest starting on its own saves when it asked for the host's list before the host had made it.
+- **Mouse aiming** at the cursor (a red crosshair in play, a red pointer elsewhere), the F1 and Esc menus by mouse,
+  a round right-stick deadzone.
+- **Costume packs**: the two official Xbox Live packs load; `tools/hr_dlc.py` builds new ones and
+  `tools/io_hunter_redeemer` takes the hunters into Blender and back (`docs/DLC.md`, `docs/MODELS.md`). Packs built
+  this way load only in the recomp (their console signature is left empty).
+- **Hi-res texture pack** revision 1: 1829 textures, the characters and props repainted at 8x.
+
+Known limits: only the first levels have been played through; co-op on one PC (controllers 2 to 4) has not been
+tested at length.
+
+## Where it stood on 2026-11-29
 
 **Playable into the first level on Direct3D 11**, as one exe, with an Inno Setup installer and a Recomp Launcher
 ZIP (README, Shipping), RedCard-style Esc / F1 menus and SMAA Ultra. It boots, plays the intro movies (Bink), shows the main menu,

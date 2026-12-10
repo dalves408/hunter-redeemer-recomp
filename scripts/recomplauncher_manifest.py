@@ -70,6 +70,7 @@ def manifest():
         '$schema': 'https://recomplauncher.com/schema/recomplauncher.json',
         'format': 1,
         'name': 'Hunter: The Reckoning - Redeemer',
+        'repo': 'dalves408/hunter-redeemer-recomp',
         'inputs': [{
             'id': 'game',
             'role': 'game',

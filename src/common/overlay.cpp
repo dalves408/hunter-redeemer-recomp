@@ -8,6 +8,8 @@
 //   F11, Alt+Enter fullscreen <-> windowed
 //   Gamepad        Back + Start opens SETTINGS; D-pad or left stick, A confirms, B or Start closes, the triggers
 //                  switch tabs
+//   Mouse          pointing chooses a row, a click changes it (on the < > arrows: that way) or presses it, the tabs
+//                  and buttons click, the wheel moves up and down, the right button closes
 //
 // Threads: the window thread owns the menus (messages and a 16 ms timer); the title's thread only waits in
 // OverlayPresent and asks the window thread to open the menu when Back + Start is pressed.
@@ -18,6 +20,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <windowsx.h>
 #include <netfw.h>
 #include <shellapi.h>
 
@@ -52,6 +55,10 @@
 namespace testpad {
 void Pad(int port, input::Pad& p);  // src/common/test_pad.cpp
 }  // namespace testpad
+
+namespace mouseaim {  // src/common/mouse_aim.cpp
+void RefreshCursor(void* hwnd);
+}  // namespace mouseaim
 
 namespace overlay {
 
@@ -103,6 +110,16 @@ DWORD g_unblock_t = 0;
 uint16_t g_pad_prev = 0;
 bool g_pad_valid = false;
 DWORD g_pad_rep = 0;
+
+// where the menu shown now was drawn (client pixels of the game window), for the mouse
+struct Hits {
+    bool dialog = false;
+    std::vector<std::pair<int, hui::Row>> rows;  // the row's index in PageRows, and where it went
+    std::vector<std::pair<int, RECT>> buttons;   // chat buttons: the row each stands for
+    RECT tabs[3]{};
+    RECT answers[2]{};                           // the quit question's NO and YES
+} g_hits;
+POINT g_mouse_last{-1, -1};
 
 // shared with the title's thread
 std::atomic<bool> g_active{false};
@@ -1172,6 +1189,15 @@ void DrawSettings() {
     int x = (c.cw - sz.cx) / 2, y = (c.ch - sz.cy) / 2;
     hui::DrawPanel(s, p, x, y, unit);
     hui::Opaque(s, p.rect);
+    g_hits = {};
+    for (int t = 0; t < 3; t++) g_hits.tabs[t] = p.tab_rect[t];
+    if (ChatMode()) {
+        int b = 0;
+        for (int i = 0; i < int(rows.size()) && b < int(p.buttons.size()); i++)
+            if (rows[i].slot < 0) g_hits.buttons.push_back({i, p.buttons[b++].rect});
+    } else {
+        for (int i = 0; i < int(p.rows.size()) && i < int(rows.size()); i++) g_hits.rows.push_back({i, p.rows[i]});
+    }
     c.End(true);
 }
 
@@ -1193,6 +1219,10 @@ void DrawQuit() {
     hui::Surface s = Surf(c);
     hui::DrawDialog(s, d, (c.cw - sz.cx) / 2, (c.ch - sz.cy) / 2, unit);
     hui::Opaque(s, d.rect);
+    g_hits = {};
+    g_hits.dialog = true;
+    g_hits.answers[0] = d.buttons[0].rect;
+    g_hits.answers[1] = d.buttons[1].rect;
     c.End(true);
 }
 
@@ -1267,8 +1297,10 @@ void Open(bool settings) {
     g_active = true;
     FwCheck();
     SetTimer(g_game, kTimer, 16, nullptr);
+    GetCursorPos(&g_mouse_last);
     DrawQuit();
     ShowWindow(g_win, SW_SHOWNOACTIVATE);
+    mouseaim::RefreshCursor(g_game);  // the pointer over the menu
 }
 
 void Close() {
@@ -1288,6 +1320,8 @@ void Close() {
     g_edit = 0;
     g_net_drawn.clear();
     if (g_win) ShowWindow(g_win, SW_HIDE);
+    g_hits = {};
+    mouseaim::RefreshCursor(g_game);
 }
 
 void SetPage(int page) {
@@ -1467,6 +1501,80 @@ void PadMenuPoll() {
     else if (fire & 0x8) MenuKey(VK_RIGHT, false);
 }
 
+// --- the mouse ------------------------------------------------------------------------------------------------------
+
+bool In(const RECT& r, POINT p) { return PtInRect(&r, p) != 0; }
+
+bool Pickable(int row) {
+    int item = ItemAt(row);
+    return !Disabled(item) && !Shown(item);
+}
+
+// pointing: the row or button under the mouse is chosen (not while typing in a row)
+void MouseMove(POINT p) {
+    if (g_hits.dialog) {
+        for (int i = 0; i < 2; i++)
+            if (In(g_hits.answers[i], p) && g_q_sel != i) {
+                g_q_sel = i;
+                DrawQuit();
+            }
+        return;
+    }
+    if (!g_settings || g_edit) return;
+    int sel = g_sel;
+    for (auto& [row, r] : g_hits.rows)
+        if (In(r.rect, p) && Pickable(row)) sel = row;
+    for (auto& [row, rect] : g_hits.buttons)
+        if (In(rect, p)) sel = row;
+    if (sel != g_sel) {
+        g_sel = sel;
+        g_armed = false;
+        g_leave_armed = false;
+        DrawSettings();
+    }
+}
+
+void MouseClick(POINT p) {
+    if (g_hits.dialog) {
+        if (In(g_hits.answers[1], p)) Quit();
+        if (In(g_hits.answers[0], p)) Close();
+        return;
+    }
+    if (!g_settings) return;
+    for (int t = 0; t < kTabs; t++)
+        if (In(g_hits.tabs[t], p)) {
+            if (g_edit) EditKey(VK_RETURN);
+            g_sel = -1;
+            if (t != g_page) SetPage(t);
+            else DrawSettings();
+            return;
+        }
+    for (auto& [row, rect] : g_hits.buttons)
+        if (In(rect, p)) {
+            if (g_edit) EditKey(VK_RETURN);
+            if (!g_active) return;
+            g_sel = row;
+            Change(row, 0);
+            return;
+        }
+    for (auto& [row, r] : g_hits.rows) {
+        if (!In(r.rect, p) || !Pickable(row)) continue;
+        if (g_edit) {
+            int editing = g_edit;
+            EditKey(VK_RETURN);  // a click keeps what was typed
+            if (!g_active) return;
+            if (ItemAt(row) == editing) {
+                DrawSettings();
+                return;
+            }
+        }
+        if (row != g_sel) g_armed = g_leave_armed = false;
+        g_sel = row;
+        Change(row, In(r.prev, p) ? -1 : In(r.next, p) ? +1 : 0);
+        return;
+    }
+}
+
 void Tick() {
     if (g_building) {
         if (gpu::ShaderBuildStatus(nullptr, nullptr)) {
@@ -1495,8 +1603,9 @@ void Tick() {
     }
     if (g_unblock_wait) {
         input::Pad p = AnyPad();
-        bool idle = !p.connected || (!PadBits(p) && !(GetAsyncKeyState(VK_RETURN) & 0x8000) &&
-                                     !(GetAsyncKeyState(VK_SPACE) & 0x8000));
+        bool idle = (!p.connected || !PadBits(p)) && !(GetAsyncKeyState(VK_RETURN) & 0x8000) &&
+                    !(GetAsyncKeyState(VK_SPACE) & 0x8000) && !(GetAsyncKeyState(VK_LBUTTON) & 0x8000) &&
+                    !(GetAsyncKeyState(VK_RBUTTON) & 0x8000);
         if (idle || GetTickCount() - g_unblock_t > 2000) {
             input::SetBlocked(false);
             g_unblock_wait = false;
@@ -1506,6 +1615,9 @@ void Tick() {
 }
 
 }  // namespace
+
+// a menu is up (any thread)
+bool MenuOpen() { return g_active.load(); }
 
 // GameInfo::message, window thread: true takes the message
 bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* result) {
@@ -1521,6 +1633,24 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
         return true;
     }
     if (!g_net_timer && netplay::Active()) StartNetTimer();
+    if (g_active && !g_building && (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK ||
+                                    msg == WM_RBUTTONDOWN || msg == WM_MOUSEWHEEL)) {
+        POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        if (msg == WM_MOUSEMOVE) {
+            POINT sp = pt;
+            ClientToScreen(g_game, &sp);
+            if (sp.x != g_mouse_last.x || sp.y != g_mouse_last.y) MouseMove(pt);  // a real move, not a redraw's
+            g_mouse_last = sp;
+        } else if (msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) {
+            MouseClick(pt);
+        } else if (msg == WM_RBUTTONDOWN) {
+            MenuKey(VK_ESCAPE, false);
+        } else if (GET_WHEEL_DELTA_WPARAM(wp)) {
+            MenuKey(GET_WHEEL_DELTA_WPARAM(wp) > 0 ? VK_UP : VK_DOWN, false);
+        }
+        *result = 0;
+        return true;
+    }
     if (msg == WM_CHAR && g_active && g_edit) {
         EditChar(wchar_t(wp));
         DrawSettings();

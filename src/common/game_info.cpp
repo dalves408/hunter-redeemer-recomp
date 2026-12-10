@@ -16,7 +16,14 @@ void Pad(int port, input::Pad& p);
 // src/common/mouse_aim.cpp: the right stick toward the mouse cursor while the mouse is in use
 namespace mouseaim {
 void Apply(int port, input::Pad& p);
+void Window(void* hwnd);
+bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* result);
 }  // namespace mouseaim
+
+static bool MessageHook(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* result) {
+    return mouseaim::Message(hwnd, msg, wp, lp, result) || overlay::Message(hwnd, msg, wp, lp, result);
+}
+
 
 static void PadHook(int port, input::Pad& p) {
     testpad::Pad(port, p);
@@ -31,15 +38,15 @@ const app::GameInfo app::kGame = {
     .log = "hunter_redeemer",                       // log file prefix
     .settings = "settings.toml",                    // settings file beside the exe
     .splash = L"splash",                            // optional splash.png or splash.bmp beside the exe
-    .missing = L"Put the game in the assets folder: its disc image (.iso), or default.xbe with its Media folder beside it.",
+    .missing = L"The game files were not found.",
     .images = {{"default.xbe", "HunterRedeemer"}},  // each recompiled xbe and its exe, for title launches
     .options = {},                                  // game settings kept in the settings file
     .load = nullptr,                                // reads more from the settings file's toml::table
     .save = nullptr,                                // writes more into it
     .init = overlay::Init,                          // after the settings load, before the window and boot
     .loaded = nullptr,                              // image in memory, before its entry point runs
-    .window = nullptr,                              // the game window is up
-    .message = overlay::Message,                    // window messages first; true takes one (Esc, F1)
+    .window = mouseaim::Window,                     // the game window is up: the game's own cursor
+    .message = MessageHook,                         // window messages first; true takes one (the cursor, Esc, F1)
     .ui = nullptr,                                  // ImGui drawing each frame
     .pad = PadHook,                                 // changes a polled pad: XBE_PAD_SCRIPT, mouse aiming
     .rumble = nullptr,                              // changes a rumble before it is set

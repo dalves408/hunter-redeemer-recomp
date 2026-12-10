@@ -113,6 +113,7 @@ struct State {
     std::filesystem::path data_dir, online_dir;
     std::vector<SaveFile> files;    // host
     std::vector<uint8_t> manifest;  // host: the list as sent
+    std::atomic<bool> manifest_ready{false};  // host: manifest is complete (until then no list is served)
     FILE* srv_f = nullptr;          // host, network thread: the file being sent
     uint32_t srv_file = kManifest;
     uint32_t dl_file = kManifest - 1;  // guest: the file coming in
@@ -478,6 +479,7 @@ void MakeManifest() {
     }
     LOGR("netplay: our saves for the guests: %zu files and folders, %llu KB", g->files.size(),
          (unsigned long long)(bytes / 1024));
+    g->manifest_ready.store(true, std::memory_order_release);
 }
 
 // host, network thread: chunk c of file (kManifest: the list)
@@ -486,6 +488,8 @@ void ServeSave(int pi, uint32_t file, uint32_t c) {
     uint64_t total = 0, off = uint64_t(c) * kChunk;
     int len = 0;
     if (file == kManifest) {
+        // not built yet: no answer, the guest asks again (an empty list would send it off on its own saves)
+        if (!g->manifest_ready.load(std::memory_order_acquire)) return;
         total = g->manifest.size();
         if (off < total) {
             len = int(std::min<uint64_t>(kChunk, total - off));
@@ -588,7 +592,7 @@ bool Download(uint32_t file, uint64_t size, std::vector<uint8_t>& out) {
             g->wake.wait_for(l, std::chrono::milliseconds(3));
         }
         Pump();
-        if (g->pr[0].gone || Ms() - g->pr[0].heard > kGiveUpMs) return false;
+        if (g->pr[0].gone || int32_t(Ms() - g->pr[0].heard) > int32_t(kGiveUpMs)) return false;
     }
 }
 
@@ -765,7 +769,7 @@ void Thread() {
             }
             for (int i = 0; i < g->npr; i++) {
                 Peer& r = g->pr[i];
-                if (!r.gone && r.heard && Ms() - r.heard > kGiveUpMs) Drop(i, "went quiet");
+                if (!r.gone && r.heard && int32_t(Ms() - r.heard) > int32_t(kGiveUpMs)) Drop(i, "went quiet");
             }
         }
         fd_set rd;
@@ -1026,11 +1030,17 @@ bool Active() {
     return on;
 }
 
+void HostWaitForSaves();
+
 std::string DataDir(const std::string& normal) {
     if (!Active()) return normal;
     g->data_dir = std::filesystem::path(normal);
     if (g->mode == Mode::Host) {
-        if (!std::getenv("HR_NETPLAY_OWN_SAVES")) MakeManifest();
+        if (!std::getenv("HR_NETPLAY_OWN_SAVES") && !g->manifest_ready) {
+            MakeManifest();
+            // the guests came in before the list was ready: boot once they have the saves
+            if (g->connected) HostWaitForSaves();
+        }
         return normal;
     }
     g->online_dir = std::filesystem::path(normal + "_online");
@@ -1063,8 +1073,13 @@ void Connect() {
         ReceiveSaves();
         return;
     }
-    // the host boots once every guest has its saves (the files are read as they are now)
-    if (g->manifest.empty()) return;
+    // the host boots once every guest has its saves (the files are read as they are now); not listed yet: DataDir
+    // lists them and waits
+    if (!g->manifest_ready) return;
+    HostWaitForSaves();
+}
+
+void HostWaitForSaves() {
     g->receiving = true;
     for (;;) {
         Pump();
