@@ -3,10 +3,11 @@
     python -I scripts/merge_shader_keys.py <log or shader_keys_local.bin> [...] [--base installer/shader_keys.bin] [--out <file>]
 
 At each start the game writes into its log every shader key this PC has that the shipped shader_keys.bin lacks, one
-"[SHADER-KEY] HRK1 <base64>" line each (sdk/runtime/gpu/d3d11.cpp, StartShaderBuild). Recomp Launcher sends the newest
-log with a report and players attach logs to issues, so those logs carry the shaders they met. This reads any number
-of logs and key files (shader_keys_local.bin beside a player's game), drops duplicates and keys from a build with
-another key layout, and writes the base list followed by the new keys in the order first seen.
+"[SHADER-KEY] HRK1 <base64>" line each (sdk/runtime/gpu/d3d11.cpp, StartShaderBuild), and a new key the moment the
+game first draws with it (RecordKey), so a log sent right after a stutter has its shader. Recomp Launcher sends
+the newest log with a report and players attach logs to issues, so those logs carry the shaders they met. This
+reads any number of logs and key files (shader_keys_local.bin beside a player's game), drops duplicates and keys from
+a build with another key layout, and writes the base list followed by the new keys in the order first seen.
 
 A key is what a shader is generated from: a pixel shader's combiner state, or a vertex shader's inputs (the game's
 vertex program or its fixed function setup). No paths, names or hardware details.

@@ -1042,8 +1042,9 @@ ID3D11SamplerState* D3D11Backend::Sampler(const D3D11_SAMPLER_DESC& d) {
 // compiled code would not. The shipped shader_keys.bin and this PC's shader_keys_local.bin (added to as the game
 // draws something new) are built at startup on every core, into shaders.cache, before the game needs them; the
 // panel in the menus' style (src/common/overlay.cpp) holds the game at its first frame while 20 or more build.
-// Every start also logs this PC's keys the shipped list lacks as "[SHADER-KEY] HRK1 <base64>" lines, which
-// scripts/merge_shader_keys.py folds into installer/shader_keys.bin from players' logs.
+// Every start also logs this PC's keys the shipped list lacks as "[SHADER-KEY] HRK1 <base64>" lines, and RecordKey
+// logs each new key the moment the game first draws with it, which scripts/merge_shader_keys.py folds into
+// installer/shader_keys.bin from players' logs.
 std::string SpriteSizeHlsl(std::string s);
 
 namespace {
@@ -1172,6 +1173,14 @@ void D3D11Backend::RecordKey(uint8_t kind, const void* data, size_t size) {
     std::fwrite(&n, 4, 1, keys_out_);
     std::fwrite(data, 1, size, keys_out_);
     std::fflush(keys_out_);
+    // into this run's log as well, so a report sent right after a stutter carries the shader that caused it
+    static int live = 0;
+    if (live++ < 3000) {
+        std::vector<uint8_t> b(1 + size);
+        b[0] = kind;
+        std::memcpy(b.data() + 1, data, size);
+        LOGR("[SHADER-KEY] HRK1 %s", Base64(b.data(), b.size()).c_str());
+    }
 }
 
 void D3D11Backend::StartShaderBuild() {
