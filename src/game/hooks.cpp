@@ -321,4 +321,17 @@ X86_FUNC(sub_0014E7B0) {
     std::memcpy(base + v + 4, &ny, 4);
 }
 
-
+// --- ranged shots along the aim ----------------------------------------------------------------------------------------
+//
+// A spawned shot (weapon types 4, 5 and 9: the Judge's crossbow bolts among them; 0x88280, the loop at 0x883C7) is
+// turned to the owner's shot direction (+0xBB0, the aim at any angle or the auto-aim target) only while the right
+// stick is pushed or auto-aim has a target, which 0x23D10 (the owner's flag 0x1084 & 0x200) tells at 0x8846B.
+// Otherwise it took the pose of the weapon model's "muzzleR" node, which the animations hold to eight directions, so
+// shots fired running or with the mouse went out eight ways. For the player that check now says yes, so every shot
+// goes where the hunter faces.
+X86_EXTERN_FUNC(__imp__sub_00023D10);
+X86_FUNC(sub_00023D10) {
+    uint32_t ret = X86_MEM32(ctx.esp), self = ctx.ecx;
+    __imp__sub_00023D10(ctx, base);
+    if (ret == 0x88470u && self >= 0x10000 && self < 0x4000000 && X86_MEM32(self) == 0x2BB4ECu) ctx.eax = 1;
+}
