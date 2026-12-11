@@ -7,7 +7,8 @@
 // the arrow keys pushed take over, and leaving the mouse alone gives the facing back to the run direction.
 //
 // The cursor is the game's own: a red reticle over gameplay, a red pointer elsewhere (made here at the window's
-// DPI).
+// DPI). It hides once the mouse has been left alone for 3 seconds (playing with a pad), and comes back when it moves
+// or a mouse button is pressed.
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
 #include <windows.h>
@@ -236,7 +237,13 @@ HCURSOR MakePointer(int size) {
 
 HCURSOR g_reticle = nullptr, g_pointer = nullptr;
 
+// the mouse last moved or had a button pressed; the cursor hides kHideMs after
+constexpr int64_t kHideMs = 3000;
+std::atomic<int64_t> g_mouse_at{NowMs()};
+bool Idle() { return NowMs() - g_mouse_at.load() > kHideMs; }
+
 HCURSOR Want() {
+    if (Idle()) return nullptr;
     if (!g_pointer) {
         HWND hwnd = static_cast<HWND>(app::Window());
         UINT dpi = hwnd ? GetDpiForWindow(hwnd) : 96;
@@ -263,9 +270,10 @@ void SetTestCursor(float fx, float fy) {
 }
 
 void Apply(int port, input::Pad& p) {
-    if (port != 0 || !app::Get().keyboard) return;
+    if (port != 0) return;
     HWND hwnd = static_cast<HWND>(app::Window());
     if (!hwnd) return;
+    if (!app::Get().keyboard) return;
     bool gameplay = app::g_gameplay.load();
     bool focused = GetForegroundWindow() == hwnd;
     static int cursor_for = -1;
@@ -313,8 +321,32 @@ void Apply(int port, input::Pad& p) {
 
 void RefreshCursor(void* hwnd);
 
-// GameInfo::window: the game sets the cursor, not ImGui
-void Window(void*) { ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange; }
+// GameInfo::window: the game sets the cursor, not ImGui; a watch on the mouse hides the cursor when it is left alone
+// (its own thread: the game's pad polls stop while it waits, at the shader build or the consent question)
+void Window(void*) {
+    ImGui::GetIO().ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
+    static bool started = false;
+    if (started) return;
+    started = true;
+    CloseHandle(CreateThread(nullptr, 0, [](void*) -> DWORD {
+        POINT last{};
+        GetCursorPos(&last);
+        bool hidden = false;
+        for (;;) {
+            Sleep(100);
+            POINT at{};
+            if (!GetCursorPos(&at)) at = last;  // none while the desktop changes (a mode switch): not a move
+            bool buttons = (GetAsyncKeyState(VK_LBUTTON) | GetAsyncKeyState(VK_RBUTTON) | GetAsyncKeyState(VK_MBUTTON)) & 0x8000;
+            if (at.x != last.x || at.y != last.y || buttons || NowMs() - g_test_at.load() < 200) g_mouse_at = NowMs();
+            last = at;
+            HWND hwnd = static_cast<HWND>(app::Window());
+            if (hwnd && Idle() != hidden) {
+                hidden = !hidden;
+                PostMessageW(hwnd, kCursorChanged, 0, 0);
+            }
+        }
+    }, nullptr, 0, nullptr));
+}
 
 // window messages before the menus: the cursor
 bool Message(void* hwnd, uint32_t msg, uintptr_t, intptr_t lp, intptr_t* result) {
@@ -323,6 +355,16 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t, intptr_t lp, intptr_t* result)
         SetCursor(Want());
         *result = TRUE;
         return true;
+    }
+    if (msg == WM_MOUSEMOVE) {  // shown again at once (not a move: Windows sends one when a window comes or goes)
+        static intptr_t last = -1;
+        if (lp != last) {
+            last = lp;
+            bool was_idle = Idle();
+            g_mouse_at = NowMs();
+            if (was_idle) SetCursor(Want());
+        }
+        return false;
     }
     if (msg == kCursorChanged) {
         RefreshCursor(h);
