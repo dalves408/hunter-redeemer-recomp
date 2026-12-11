@@ -1501,11 +1501,27 @@ static void DrawInline(uint32_t prim, const std::vector<uint32_t>& vertices) {
     else LOG_FIRST(8, "d3d: EndPush primitive %u dropped, %u bytes of vertices of %u", prim, bytes, stride);
 }
 
+// a primitive drawn from the bound vertex streams: by index elements, as DrawIndexedVertices does, or as runs of
+// vertices, as DrawVertices does
+static void DrawArrays(uint32_t prim, const std::vector<uint16_t>& indices,
+                       const std::vector<std::pair<uint32_t, uint32_t>>& runs) {
+    if (indices.empty() && runs.empty()) return;
+    SyncDeferred();
+    if (!g_backend) return;
+    if (!indices.empty())
+        g_backend->Draw(g_state, prim, 0, uint32_t(indices.size()), reinterpret_cast<const uint8_t*>(indices.data()));
+    for (auto [start, count] : runs) g_backend->Draw(g_state, prim, start, count, nullptr);
+}
+
 static void RunCommands(uint32_t begin, uint32_t end) {
     constexpr uint32_t kBeginEnd = 0x17FC, kInlineArray = 0x1818;
-    // vertex array offsets and formats, then index elements and draw arrays up to the inline array
-    constexpr uint32_t kArrayOffsets = 0x1720, kArrayFormatsEnd = 0x17A0, kArrayDraws = 0x1800;
+    // vertex array offsets and formats (which a title's own commands would have to fix up, not run), then index
+    // elements (16 bits twice, 32 bits once) and draw arrays (start in bits 0 to 23, count less 1 above)
+    constexpr uint32_t kArrayOffsets = 0x1720, kArrayFormatsEnd = 0x17A0;
+    constexpr uint32_t kElement16 = 0x1800, kElement32 = 0x1808, kDrawArrays = 0x1810;
     static std::vector<uint32_t> vertices;
+    static std::vector<uint16_t> indices;
+    static std::vector<std::pair<uint32_t, uint32_t>> runs;
     uint32_t prim = 0;
     for (uint32_t p = begin; begin && p + 4 <= end;) {
         // count in bits 18 to 28, bit 30 keeps the method for every value
@@ -1520,13 +1536,24 @@ static void RunCommands(uint32_t begin, uint32_t end) {
             ApplyVisibilityMethod(m, v);
             if (m == kInlineArray) {
                 if (prim) vertices.push_back(v);
+            } else if (m >= kElement16 && m < kElement32) {
+                if (prim) indices.insert(indices.end(), {uint16_t(v), uint16_t(v >> 16)});
+            } else if (m >= kElement32 && m < kDrawArrays) {
+                if (prim) indices.push_back(uint16_t(v));
+            } else if (m >= kDrawArrays && m < kInlineArray) {
+                if (prim) runs.emplace_back(v & 0xFFFFFF, (v >> 24) + 1);
             } else if (m == kBeginEnd) {
-                if (!v && prim) DrawInline(prim, vertices);
+                if (!v && prim) {
+                    DrawInline(prim, vertices);
+                    DrawArrays(prim, indices, runs);
+                }
                 prim = v;
                 vertices.clear();
+                indices.clear();
+                runs.clear();
                 ApplyImmediate(m, v);
-            } else if ((m >= kArrayOffsets && m < kArrayFormatsEnd) || (m >= kArrayDraws && m < kInlineArray)) {
-                LOG_FIRST(16, "d3d: pushed commands draw from vertex arrays (method %04X), which is not run", m);
+            } else if (m >= kArrayOffsets && m < kArrayFormatsEnd) {
+                LOG_FIRST(16, "d3d: pushed commands set vertex arrays (method %04X), which is not run", m);
             } else if (!ApplyConstant(m, v) && !ApplyImmediate(m, v) && m >> 2 < g_state.simple.size()) {
                 SetSimple(m, v);
             }
