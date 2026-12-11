@@ -994,6 +994,72 @@ void DrawDialog(Surface& s, Dialog& d, int x, int y, int u) {
     Chrome(s, d.rect, u);
 }
 
+SIZE ConsentSize(int u) { return {u * 16, u * 76 / 10}; }
+
+void DrawConsent(Surface& s, Consent& c, int x, int y, int u) {
+    SIZE size = ConsentSize(u);
+    c.rect = {x, y, x + size.cx, y + size.cy};
+    VGradient(s, c.rect, kTop, kBottom);
+    Glyph(s, x + size.cx - u * 5, y, u * 5, 50);
+    int pad = u * 6 / 10, l = x + pad, r = x + size.cx - pad;
+    HFONT ft = Title(u * 90 / 100);
+    FireText(s, {l, y + u * 3 / 10, r, y + u * 15 / 10}, "SHARE NEW SHADERS?", ft, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    DeleteObject(ft);
+    HFONT fi = Body(u * 44 / 100);
+    Text(s, {l + u / 2, y + u * 17 / 10, r - u / 2, y + u * 30 / 10},
+         "This project is new, and every PC builds shaders we haven't collected yet. Share yours to cut stutters for "
+         "other players and help the project grow.",
+         fi, kText, DT_CENTER | DT_TOP | DT_WORDBREAK);
+    DeleteObject(fi);
+
+    // the two cards: YES (A) on the left, NO (B) on the right
+    static const char* const kWord[2] = {"YES", "NO"};
+    static const char* const kLine[2] = {"Share my new shaders and get the latest list.", "Don't share or download anything."};
+    static const char* const kKey[2] = {"A", "B"};
+    static const uint32_t kKeyCol[2] = {0x5DB043, 0xE0443C};  // the Xbox pad's A and B
+    int gap = u * 4 / 10, cw = (r - l - gap) / 2, ct = y + u * 31 / 10, cb = ct + u * 26 / 10;
+    int dot = u * 8 / 10;
+    for (int i = 0; i < 2; i++) {
+        int a = l + i * (cw + gap);
+        c.card[i] = {a, ct, a + cw, cb};
+        VGradient(s, c.card[i], {30, 46, 90}, {14, 22, 48});
+        if (c.hover == i) Tint(s, c.card[i], RGB(255, 255, 255), 0.10f);
+        Frame(s, c.card[i], c.hover == i ? kEmber : kSteelDim, c.hover == i ? std::max(2, u / 16) : 1);
+    }
+    {  // the round buttons, smooth
+        GdipStart();
+        GdiFlush();
+        gp::Bitmap bmp(s.w, s.h, s.w * 4, PixelFormat32bppPARGB, reinterpret_cast<BYTE*>(s.px));
+        gp::Graphics g(&bmp);
+        g.SetSmoothingMode(gp::SmoothingModeAntiAlias);
+        Pen2 p{g, 0, 0, 1};
+        for (int i = 0; i < 2; i++) {
+            float cx = float(c.card[i].left + u / 3 + dot / 2), cy = float(ct + u / 3 + dot / 2);
+            p.Circle(cx, cy, dot / 2.f + std::max(1, u / 24), 0x0A0E18);
+            p.Circle(cx, cy, dot / 2.f, kKeyCol[i]);
+        }
+    }
+    HFONT fk = BodyBold(u * 60 / 100), fw = Title(u * 70 / 100), fl = Body(u * 44 / 100);
+    for (int i = 0; i < 2; i++) {
+        int a = c.card[i].left + u / 3;
+        Text(s, {a, ct + u / 3, a + dot, ct + u / 3 + dot}, kKey[i], fk, kTextHi, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        Text(s, {a + dot + u / 4, ct + u / 3, c.card[i].right - u / 3, ct + u / 3 + dot}, kWord[i], fw,
+             i == 0 ? RGB(178, 230, 150) : RGB(255, 170, 160), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        Text(s, {a, ct + u * 13 / 10, c.card[i].right - u / 3, cb - u / 8}, kLine[i], fl,
+             c.hover == i ? kTextHi : kText, DT_LEFT | DT_TOP | DT_WORDBREAK);
+    }
+    DeleteObject(fk);
+    DeleteObject(fw);
+    DeleteObject(fl);
+
+    HFONT fs = Body(u * 38 / 100);
+    Text(s, {l, cb + u * 3 / 10, r, y + size.cy - u / 4},
+         "Only shader data is shared: no names, saves or PC details.\nChange this any time in F1 > CONTROLS or Config.exe.",
+         fs, kSteel, DT_CENTER | DT_TOP);
+    DeleteObject(fs);
+    Chrome(s, c.rect, u);
+}
+
 void Opaque(Surface& s, const RECT& r) {
     GdiFlush();
     RECT c = Clip(s, r);

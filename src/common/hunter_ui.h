@@ -149,6 +149,16 @@ SIZE DialogSize(int u);  // the default dialog's
 SIZE DialogSize(const Dialog& d, int u);
 void DrawDialog(Surface& s, Dialog& d, int x, int y, int u);
 
+// "SHARE NEW SHADERS?", asked once after the first shader build: the title, a short reason, then YES (A) on the left
+// and NO (B) on the right, each a card with its button and one line, the small print under them. Nothing is focused:
+// a press of A or B, or a click on a card, answers.
+struct Consent {
+    int hover = -1;  // the card under the mouse: 0 YES, 1 NO
+    RECT rect{}, card[2]{};  // drawn here: the whole, YES, NO
+};
+SIZE ConsentSize(int u);
+void DrawConsent(Surface& s, Consent& c, int x, int y, int u);
+
 // the chat pop-up over the game: the sender and the message on a card at the top of a w x h screen
 void DrawToast(Surface& s, int w, int h, const std::string& name, const std::string& text, bool alert, RECT* drawn);
 

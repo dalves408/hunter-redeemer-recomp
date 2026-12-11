@@ -131,7 +131,7 @@ POINT g_mouse_last{-1, -1};
 std::atomic<bool> g_active{false};
 bool g_building = false;  // window thread: the "PREPARING SHADERS" panel is up
 bool g_consent = false;   // window thread: "SHARE NEW SHADERS?" is up
-int g_c_sel = 0;          // its focused answer: 0 No, 1 Yes
+int g_c_hover = -1;       // its card under the mouse: 0 YES, 1 NO; nothing is focused
 std::atomic<bool> g_asking{false};  // the title's thread waits for the answer
 std::mutex g_lock;
 std::condition_variable g_resume;
@@ -1294,34 +1294,25 @@ void DrawBuild() {
     c.End(true);
 }
 
-// "SHARE NEW SHADERS?": asked once, after the shaders are built and before the game starts; A / Space / Y yes,
-// B / Esc / N no, or the buttons (Left/Right and Enter, the mouse)
+// "SHARE NEW SHADERS?": asked once, after the shaders are built and before the game starts. Nothing is focused: A, Y
+// or Space answers yes, B, N, Esc or Backspace no, or a click on a card.
 void DrawConsent() {
     Canvas c;
     if (!c.Begin()) return;
-    hui::Dialog d;
-    d.title = "SHARE NEW SHADERS?";
-    d.message = "Yes: the shaders this PC builds that the game does not ship yet are sent to the project, and the "
-                "game downloads the project's newest shader list, so fewer stutters for everyone. Only shader data "
-                "goes either way: no names, saves or PC details. No: nothing is sent or downloaded. You can change "
-                "this at any time in F1 > CONTROLS or in Config.exe.";
-    d.width = 16;
-    d.lines = 6;
-    d.buttons = {{"B   NO"}, {"A   YES"}};
-    d.buttons[g_c_sel].focused = true;
-    d.buttons[g_c_sel].primary = true;
+    hui::Consent d;
+    d.hover = g_c_hover;
     int unit = std::max(c.ch * 7 / 100, 20);
-    SIZE sz = hui::DialogSize(d, unit);
+    SIZE sz = hui::ConsentSize(unit);
     if (sz.cx > c.cw * 9 / 10) unit = unit * (c.cw * 9 / 10) / sz.cx;
-    sz = hui::DialogSize(d, unit);
+    sz = hui::ConsentSize(unit);
     if (sz.cy > c.ch * 9 / 10) unit = unit * (c.ch * 9 / 10) / sz.cy;
-    sz = hui::DialogSize(d, unit);
+    sz = hui::ConsentSize(unit);
     hui::Surface s = Surf(c);
-    hui::DrawDialog(s, d, (c.cw - sz.cx) / 2, (c.ch - sz.cy) / 2, unit);
+    hui::DrawConsent(s, d, (c.cw - sz.cx) / 2, (c.ch - sz.cy) / 2, unit);
     hui::Opaque(s, d.rect);
     g_hits = {};
-    g_hits.answers[0] = d.buttons[0].rect;
-    g_hits.answers[1] = d.buttons[1].rect;
+    g_hits.answers[0] = d.card[1];  // NO
+    g_hits.answers[1] = d.card[0];  // YES
     c.End(true);
 }
 
@@ -1346,11 +1337,6 @@ void Answer(bool yes) {
 
 void ConsentKey(WPARAM k) {
     switch (k) {
-        case VK_LEFT: case VK_RIGHT: case VK_TAB:
-            g_c_sel ^= 1;
-            DrawConsent();
-            return;
-        case VK_RETURN: Answer(g_c_sel == 1); return;
         case VK_SPACE: case 'Y': Answer(true); return;
         case VK_ESCAPE: case VK_BACK: case 'Q': case 'N': Answer(false); return;
     }
@@ -1666,10 +1652,7 @@ void ConsentPoll() {
     g_pad_prev = b;
     if (press & 0x1000) Answer(true);
     else if (press & 0x2000) Answer(false);
-    else if (press & 0xC) {
-        g_c_sel = (press & 0x4) ? 0 : 1;
-        DrawConsent();
-    } else {
+    else {
         RECT cr;
         GetClientRect(g_game, &cr);
         if (cr.right != g_cw || cr.bottom != g_ch) {  // the window changed: draw it again
@@ -1745,7 +1728,7 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
     if (msg == kShowConsent) {
         if (!g_consent && MakeWindow()) {
             g_consent = true;
-            g_c_sel = 0;
+            g_c_hover = -1;
             g_pad_valid = false;
             input::SetBlocked(true);
             SetTimer(g_game, kTimer, 16, nullptr);
@@ -1763,11 +1746,14 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
     if (g_consent) {
         if (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) {
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            for (int i = 0; i < 2; i++) {
-                if (!PtInRect(&g_hits.answers[i], pt)) continue;
-                if (msg != WM_MOUSEMOVE) Answer(i == 1);
-                else if (g_c_sel != i) g_c_sel = i, DrawConsent();
-                break;
+            int at = -1;  // the answer under the mouse: 0 no, 1 yes
+            for (int i = 0; i < 2; i++)
+                if (PtInRect(&g_hits.answers[i], pt)) at = i;
+            if (msg != WM_MOUSEMOVE) {
+                if (at >= 0) Answer(at == 1);
+            } else if (int hover = at < 0 ? -1 : 1 - at; hover != g_c_hover) {
+                g_c_hover = hover;
+                DrawConsent();
             }
             *result = 0;
             return true;
