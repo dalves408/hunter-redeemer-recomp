@@ -882,6 +882,7 @@ std::string FixedVertexHlsl(uint16_t regs, bool pretransformed, uint64_t decode,
     float2 sp = (float2(cp.x, -cp.y) / cp.w + 1) * 0.5 * surf.xy;
     if (surf.w == 0 && abs(sp.x - (surf.x - 0.5)) < 1e-3) cp.x = cp.w;
     if (surf.w == 0 && abs(sp.y - (surf.y - 0.5)) < 1e-3) cp.y = -cp.w;
+    cp.xy *= 1 - hud.xy;  // squeezed about the middle like the 2D HUD (widescreen: the HUD's 3D pieces)
     o.pos = cp;
     o.d0 = saturate(oD0);
     o.d1 = saturate(oD1);

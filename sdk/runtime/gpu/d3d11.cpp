@@ -2801,6 +2801,10 @@ void D3D11Backend::CaptureDraw(const State& s, uint32_t prim, uint32_t count, co
             k.src, k.dst, k.zen, k.zfunc, k.zwrite, k.zbias, k.zslope, k.cull, k.wmask, c.pc[0][0], c.pc[0][1],
             c.pc[0][2], c.pc[0][3]);
     fprintf(cap_, " vblend %u", s.rs[kRsVertexBlend]);
+    {
+        const auto& m = s.transforms[kTsProjection];  // the projection: x and y scale, and whether it is a perspective one
+        fprintf(cap_, " proj %.4f %.4f %.4f %.2f", m[0], m[5], m[11], m[15]);
+    }
     for (size_t w = 0; w < 4; w++) {
         const auto& m = s.transforms[256 + w];
         fprintf(cap_, " w%zu (%.2f %.2f %.2f)", w, m[12], m[13], m[14]);
@@ -3223,6 +3227,14 @@ void D3D11Backend::HudSqueeze(const State& s, const Assembled& a, const DrawShad
             band_y_ = y0;
             band_h_ = h;
         }
+        // the HUD's 3D pieces (the health orb at the top left) are drawn through a 640 x 480 orthographic camera that
+        // is never widened: squeezed like the 2D HUD, so they keep their shape and stay with the rest of it
+        const auto& m = s.transforms[kTsProjection];
+        float k = app::WideFactor();
+        bool ortho_4x3 =
+            m[15] == 1.0f && m[11] == 0.0f && m[5] != 0.0f && std::fabs(std::fabs(m[0] / m[5]) - 0.75f) < 0.01f;
+        if (ortho_4x3 && k > 1.001f && menu_wide_ <= 1.001f && last_gameplay_ && !last_band_h_)
+            c.hud[0] = 1 - 1 / k;
         return;
     }
     float k = app::WideFactor();
