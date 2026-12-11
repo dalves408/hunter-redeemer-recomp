@@ -45,6 +45,11 @@ disc image or game folder and remembers it (`game_path.txt`). The hi-res texture
 Linux and Steam Deck: add `HunterRedeemer.exe` to Steam as a non-Steam game and run it with Proton; no protontricks
 or launch options are needed. A native Linux version is planned.
 
+Sharing new shaders: after the first shader build the game asks once (A yes, B no). With yes it sends the shaders
+your PC builds that the game does not ship yet to the project, and downloads the project's newest shader list at each
+start, so fewer players stutter; only shader data goes either way, no names, saves or PC details. With no, nothing is
+sent and nothing is downloaded. Change it at any time with **Share new shaders** in F1 > CONTROLS or in Config.exe.
+
 ## Online play
 
 Press **F1** and open the **ONLINE** tab.
@@ -201,8 +206,12 @@ each drawn menu as a BMP there, for checking the menus without a screen capture.
   game builds every key in the shipped `shader_keys.bin` and its own list that the cache lacks, on up to 8 threads;
   with 20 or more to build it waits behind a "PREPARING SHADERS" panel (about a second for 235). Without this, a
   level's first seconds froze compiling (an in-engine cutscene's picture then trailed its sound). The log lists this
-  PC's keys the shipped list lacks as `[SHADER-KEY] HRK1` lines; `python -I scripts/merge_shader_keys.py <logs or
-  shader_keys_local.bin>` adds them to `installer/shader_keys.bin` for the next release.
+  PC's keys the shipped list lacks as `[SHADER-KEY] HRK1` lines, and players who said yes to sharing post them to the
+  project's Google Form (`src/common/shader_share.cpp`); `python -I scripts/merge_shader_keys.py <logs,
+  shader_keys_local.bin, the form's responses .csv or published CSV link>` adds them to `installer/shader_keys.bin`
+  for the next release. `python -I scripts/publish_shader_keys.py <the same>` also uploads the grown list to the
+  `shader-keys` release, which the game fetches at each start into `shader_keys_online.bin` when the player said yes
+  to sharing (players get the new shaders without a new release; anyone can also download it there by hand).
 - `XBE_CAPTURE_DIR=<dir>`: F3 saves the next frame's draws and targets there (`final.bmp` is what the game drew). F3
   also writes every guest thread's registers and stack to the log.
 - `Config.exe --shot <file.bmp> [controls]` draws its window to a BMP without showing it.

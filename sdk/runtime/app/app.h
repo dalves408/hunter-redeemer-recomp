@@ -38,6 +38,8 @@ struct Settings {
     uint32_t online_players = 1;           // players on this PC, 1 to 3
     std::string online_address;            // join: the host's address
     uint32_t online_port = 47620;
+    // send the new shaders this PC builds to the project (src/common/shader_share.cpp): -1 not asked yet, 0 no, 1 yes
+    int share_shaders = -1;
 };
 
 Settings& Get();

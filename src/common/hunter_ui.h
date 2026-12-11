@@ -32,9 +32,10 @@ struct UiSettings {
     bool textures = true;    // custom_textures
     bool keyboard = true;
     bool rumble = true;      // vibration
+    int share = -1;          // share_shaders: -1 not asked yet (the game asks at its next start), 0 off, 1 on
 };
 
-enum Item { kScale, kMode, kWide, kVsync, kFps, kAa, kAniso, kTextures, kKeyboard, kRumble, kItems };
+enum Item { kScale, kMode, kWide, kVsync, kFps, kAa, kAniso, kTextures, kKeyboard, kRumble, kShare, kItems };
 enum Page { kVideo, kControls, kPages };
 extern const char* const kPageName[kPages];
 extern const std::vector<int> kPageItems[kPages];
@@ -139,10 +140,13 @@ struct Dialog {
     std::string title = "QUIT GAME";
     std::string message = "Do you want to quit?";
     std::vector<Button> buttons;  // NO, YES
+    int width = 11;               // in units
+    int lines = 1;                // the message's lines (more than 1: wrapped, the dialog taller)
     RECT rect{};
 };
 
-SIZE DialogSize(int u);
+SIZE DialogSize(int u);  // the default dialog's
+SIZE DialogSize(const Dialog& d, int u);
 void DrawDialog(Surface& s, Dialog& d, int x, int y, int u);
 
 // the chat pop-up over the game: the sender and the message on a card at the top of a w x h screen

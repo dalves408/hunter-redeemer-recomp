@@ -1,11 +1,14 @@
 """Grows the shader key list shipped with the game (installer/shader_keys.bin) from players' logs and key files.
 
-    python -I scripts/merge_shader_keys.py <log or shader_keys_local.bin> [...] [--base installer/shader_keys.bin] [--out <file>]
+    python -I scripts/merge_shader_keys.py <log, .bin, .csv or https link> [...] [--base installer/shader_keys.bin] [--out <file>]
 
 At each start the game writes into its log every shader key this PC has that the shipped shader_keys.bin lacks, one
 "[SHADER-KEY] HRK1 <base64>" line each (sdk/runtime/gpu/d3d11.cpp, StartShaderBuild), and a new key the moment the
 game first draws with it (RecordKey), so a log sent right after a stutter has its shader. Recomp Launcher sends
-the newest log with a report and players attach logs to issues, so those logs carry the shaders they met. This
+the newest log with a report and players attach logs to issues, so those logs carry the shaders they met.
+Players who said yes to sharing (src/common/shader_share.cpp) also post their new keys to the project's Google Form:
+pass its responses sheet as a downloaded .csv, or as the link of the sheet published to the web as CSV (File > Share >
+Publish to web). Each response starts with its build's key layout, and keys from another layout are skipped. This
 reads any number of logs and key files (shader_keys_local.bin beside a player's game), drops duplicates and keys from
 a build with another key layout, and writes the base list followed by the new keys in the order first seen.
 
@@ -14,14 +17,16 @@ vertex program or its fixed function setup). No paths, names or hardware details
 """
 import argparse
 import base64
+import re
 import struct
 import sys
+import tempfile
+import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 MAGIC = b'HRSHKEY1'
 HEADER = struct.Struct('<8sII')  # magic, sizeof(PixelKey), sizeof(FixedKey)
-LINE_TAG = '[SHADER-KEY] HRK1 '
 
 
 def read_list(path):
@@ -42,27 +47,39 @@ def read_list(path):
     return header, keys
 
 
-def read_log(path):
-    """The keys in a log's [SHADER-KEY] lines."""
-    keys = []
-    with open(path, 'r', encoding='utf-8', errors='replace') as f:
-        for line in f:
-            at = line.find(LINE_TAG)
-            if at < 0:
-                continue
-            try:
-                raw = base64.b64decode(line[at + len(LINE_TAG):].strip(), validate=True)
-            except ValueError:
-                print(f'{path}: a damaged [SHADER-KEY] line skipped')
-                continue
-            if raw:
-                keys.append((raw[0], raw[1:]))
+TOKEN = re.compile(r'HRSHKEY1 (\d+) (\d+)|HRK1 ([A-Za-z0-9+/]+=*)')
+
+
+def read_text(path, header):
+    """The keys in a log's [SHADER-KEY] lines or a form response sheet's cells; a response's keys count only when its
+    layout line matches the list's (a log's keys come from the build that wrote it)."""
+    keys, layout_ok, damaged, skipped = [], True, 0, 0
+    text = Path(path).read_text(encoding='utf-8', errors='replace')
+    for m in TOKEN.finditer(text):
+        if m.group(1):
+            layout_ok = header is None or (int(m.group(1)), int(m.group(2))) == struct.unpack('<II', header[8:])
+            continue
+        if not layout_ok:
+            skipped += 1
+            continue
+        try:
+            raw = base64.b64decode(m.group(3), validate=True)
+        except ValueError:
+            damaged += 1
+            continue
+        if raw:
+            keys.append((raw[0], raw[1:]))
+    if damaged:
+        print(f'{path}: {damaged} damaged keys skipped')
+    if skipped:
+        print(f'{path}: {skipped} keys from a build with another key layout skipped')
     return keys
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('inputs', nargs='+', type=Path, help='game logs (.log) and/or key files (.bin)')
+    ap.add_argument('inputs', nargs='+', help='game logs (.log), key files (.bin), form responses (.csv or an https '
+                    'link to the sheet published as CSV)')
     ap.add_argument('--base', type=Path, default=ROOT / 'installer' / 'shader_keys.bin',
                     help='the current list (default installer/shader_keys.bin); its keys come first')
     ap.add_argument('--out', type=Path, help='where to write (default: the base list)')
@@ -78,6 +95,14 @@ def main():
 
     added = 0
     for path in args.inputs:
+        if path.startswith('https://'):
+            with urllib.request.urlopen(path, timeout=60) as r:
+                data = r.read()
+            tmp = Path(tempfile.mkdtemp()) / 'responses.csv'
+            tmp.write_bytes(data)
+            print(f'{path}: {len(data)} bytes')
+            path = tmp
+        path = Path(path)
         if path.suffix.lower() == '.bin':
             list_header, keys = read_list(path)
             if header is None:
@@ -86,12 +111,13 @@ def main():
                 print(f'{path}: from a build with another key layout, skipped')
                 continue
         else:
-            keys = read_log(path)  # a log's keys come from the build that wrote it
-        new = sum(1 for k in keys if k not in seen)
+            keys = read_text(path, header)
+        new = 0
         for key in keys:
             if key not in seen:
                 seen.add(key)
                 merged.append(key)
+                new += 1
         added += new
         print(f'{path}: {len(keys)} keys, {new} new')
 

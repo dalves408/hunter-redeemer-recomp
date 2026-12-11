@@ -122,6 +122,8 @@ Type: filesandordirs; Name: "{app}\logs"
 Type: filesandordirs; Name: "{app}\CrashDumps"
 Type: files; Name: "{app}\shaders.cache"
 Type: files; Name: "{app}\shader_keys_local.bin"
+Type: files; Name: "{app}\shader_keys_online.bin"
+Type: files; Name: "{app}\shader_keys_shared.txt"
 ; the hi-res texture pack, the texture keys the game logged and Setup's downloaded texture archives
 Type: filesandordirs; Name: "{app}\textures"
 Type: filesandordirs; Name: "{app}\downloads"

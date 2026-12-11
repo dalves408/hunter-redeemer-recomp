@@ -60,12 +60,18 @@ namespace mouseaim {  // src/common/mouse_aim.cpp
 void RefreshCursor(void* hwnd);
 }  // namespace mouseaim
 
+namespace shareshaders {  // src/common/shader_share.cpp
+bool ShouldAsk();
+void Start();
+}  // namespace shareshaders
+
 namespace overlay {
 
 namespace {
 
 constexpr UINT kOpenSettings = WM_APP + 40;  // posted by the title's thread: Back + Start
 constexpr UINT kShowBuild = WM_APP + 41;     // posted by the title's thread: the shader builder holds the game
+constexpr UINT kShowConsent = WM_APP + 42;   // posted by the title's thread: ask to share new shaders
 constexpr UINT_PTR kTimer = 0x4F56;          // the window thread's tick while a menu is open or input is held
 constexpr UINT_PTR kNetTimer = 0x4E54;       // online play: the lobby, the screens over the game, the chat pop-ups
 
@@ -124,6 +130,9 @@ POINT g_mouse_last{-1, -1};
 // shared with the title's thread
 std::atomic<bool> g_active{false};
 bool g_building = false;  // window thread: the "PREPARING SHADERS" panel is up
+bool g_consent = false;   // window thread: "SHARE NEW SHADERS?" is up
+int g_c_sel = 0;          // its focused answer: 0 No, 1 Yes
+std::atomic<bool> g_asking{false};  // the title's thread waits for the answer
 std::mutex g_lock;
 std::condition_variable g_resume;
 
@@ -145,6 +154,7 @@ hui::UiSettings Ui() {
     u.textures = s.custom_textures;
     u.keyboard = s.keyboard;
     u.rumble = s.rumble;
+    u.share = s.share_shaders;
     return u;
 }
 
@@ -176,6 +186,10 @@ void Step(int item, int dir) {
             s.rumble = u.rumble;
             if (!u.rumble)
                 for (int p = 0; p < 4; p++) input::Rumble(p, 0, 0);
+            break;
+        case hui::kShare:
+            s.share_shaders = u.share;
+            LOGR("overlay: share new shaders %s", u.share == 1 ? "on" : "off");
             break;
     }
     app::Save();
@@ -1170,7 +1184,7 @@ void DrawSettings() {
         p.hint = OnlineHint();
         p.hint_alert = g_edit || !g_online_note.empty() || g_fw == kFwBlocked;
     } else if (g_page == kControls) {
-        p.keys_slot = 2;
+        p.keys_slot = 3;
         p.keys_on = u.keyboard;
         p.hint = "Gamepads work as they are plugged in; Back + Start opens this menu. Tab or the triggers switch tabs. "
                  "F1, Esc or B closes.";
@@ -1278,6 +1292,68 @@ void DrawBuild() {
     DeleteObject(fill);
     hui::Opaque(s, d.rect);
     c.End(true);
+}
+
+// "SHARE NEW SHADERS?": asked once, after the shaders are built and before the game starts; A / Space / Y yes,
+// B / Esc / N no, or the buttons (Left/Right and Enter, the mouse)
+void DrawConsent() {
+    Canvas c;
+    if (!c.Begin()) return;
+    hui::Dialog d;
+    d.title = "SHARE NEW SHADERS?";
+    d.message = "Yes: the shaders this PC builds that the game does not ship yet are sent to the project, and the "
+                "game downloads the project's newest shader list, so fewer stutters for everyone. Only shader data "
+                "goes either way: no names, saves or PC details. No: nothing is sent or downloaded. You can change "
+                "this at any time in F1 > CONTROLS or in Config.exe.";
+    d.width = 16;
+    d.lines = 6;
+    d.buttons = {{"B   NO"}, {"A   YES"}};
+    d.buttons[g_c_sel].focused = true;
+    d.buttons[g_c_sel].primary = true;
+    int unit = std::max(c.ch * 7 / 100, 20);
+    SIZE sz = hui::DialogSize(d, unit);
+    if (sz.cx > c.cw * 9 / 10) unit = unit * (c.cw * 9 / 10) / sz.cx;
+    sz = hui::DialogSize(d, unit);
+    if (sz.cy > c.ch * 9 / 10) unit = unit * (c.ch * 9 / 10) / sz.cy;
+    sz = hui::DialogSize(d, unit);
+    hui::Surface s = Surf(c);
+    hui::DrawDialog(s, d, (c.cw - sz.cx) / 2, (c.ch - sz.cy) / 2, unit);
+    hui::Opaque(s, d.rect);
+    g_hits = {};
+    g_hits.answers[0] = d.buttons[0].rect;
+    g_hits.answers[1] = d.buttons[1].rect;
+    c.End(true);
+}
+
+void Answer(bool yes) {
+    app::Settings& s = app::Get();
+    s.share_shaders = yes ? 1 : 0;
+    app::Save();
+    LOGR("overlay: share new shaders: %s", yes ? "yes" : "no");
+    g_consent = false;
+    g_hits = {};
+    if (g_win && !g_active) ShowWindow(g_win, SW_HIDE);
+    // the game gets its controllers back once the answer's button is let go
+    g_unblock_wait = true;
+    g_unblock_t = GetTickCount();
+    {
+        std::lock_guard lock(g_lock);
+        g_asking = false;
+    }
+    g_resume.notify_all();
+    mouseaim::RefreshCursor(g_game);
+}
+
+void ConsentKey(WPARAM k) {
+    switch (k) {
+        case VK_LEFT: case VK_RIGHT: case VK_TAB:
+            g_c_sel ^= 1;
+            DrawConsent();
+            return;
+        case VK_RETURN: Answer(g_c_sel == 1); return;
+        case VK_SPACE: case 'Y': Answer(true); return;
+        case VK_ESCAPE: case VK_BACK: case 'Q': case 'N': Answer(false); return;
+    }
 }
 
 void Open(bool settings) {
@@ -1575,7 +1651,40 @@ void MouseClick(POINT p) {
     }
 }
 
+uint16_t PadBits(const input::Pad& p);
+input::Pad AnyPad();
+
+void ConsentPoll() {
+    input::Pad p = AnyPad();
+    uint16_t b = p.connected ? PadBits(p) : 0;
+    if (!g_pad_valid) {  // what was held when it came up does not count
+        g_pad_prev = b;
+        g_pad_valid = true;
+        return;
+    }
+    uint16_t press = b & ~g_pad_prev;
+    g_pad_prev = b;
+    if (press & 0x1000) Answer(true);
+    else if (press & 0x2000) Answer(false);
+    else if (press & 0xC) {
+        g_c_sel = (press & 0x4) ? 0 : 1;
+        DrawConsent();
+    } else {
+        RECT cr;
+        GetClientRect(g_game, &cr);
+        if (cr.right != g_cw || cr.bottom != g_ch) {  // the window changed: draw it again
+            g_cw = cr.right;
+            g_ch = cr.bottom;
+            DrawConsent();
+        }
+    }
+}
+
 void Tick() {
+    if (g_consent) {
+        ConsentPoll();
+        return;
+    }
     if (g_building) {
         if (gpu::ShaderBuildStatus(nullptr, nullptr)) {
             DrawBuild();
@@ -1633,6 +1742,46 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
         return true;
     }
     if (!g_net_timer && netplay::Active()) StartNetTimer();
+    if (msg == kShowConsent) {
+        if (!g_consent && MakeWindow()) {
+            g_consent = true;
+            g_c_sel = 0;
+            g_pad_valid = false;
+            input::SetBlocked(true);
+            SetTimer(g_game, kTimer, 16, nullptr);
+            DrawConsent();
+            ShowWindow(g_win, SW_SHOWNOACTIVATE);
+            mouseaim::RefreshCursor(g_game);
+        } else if (!g_consent) {
+            Answer(false);  // no window to ask in: asked again at the next start
+            app::Get().share_shaders = -1;
+            app::Save();
+        }
+        *result = 0;
+        return true;
+    }
+    if (g_consent) {
+        if (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK) {
+            POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            for (int i = 0; i < 2; i++) {
+                if (!PtInRect(&g_hits.answers[i], pt)) continue;
+                if (msg != WM_MOUSEMOVE) Answer(i == 1);
+                else if (g_c_sel != i) g_c_sel = i, DrawConsent();
+                break;
+            }
+            *result = 0;
+            return true;
+        }
+        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) {
+            if (!(lp & (1L << 30))) ConsentKey(wp);
+            *result = 0;
+            return true;
+        }
+        if (msg == WM_KEYUP || msg == WM_SYSKEYUP || msg == WM_CHAR) {
+            *result = 0;
+            return true;
+        }
+    }
     if (g_active && !g_building && (msg == WM_MOUSEMOVE || msg == WM_LBUTTONDOWN || msg == WM_LBUTTONDBLCLK ||
                                     msg == WM_RBUTTONDOWN || msg == WM_MOUSEWHEEL)) {
         POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
@@ -1716,6 +1865,20 @@ void Present() {
         while (gpu::ShaderBuildStatus(nullptr, nullptr)) std::this_thread::sleep_for(std::chrono::milliseconds(20));
         audio::SetMuted(false);
     }
+    // then, once, whether to share the new shaders this PC builds (not while playing online: asked next time)
+    static bool asked = false;
+    if (!asked) {
+        asked = true;
+        if (shareshaders::ShouldAsk() && !netplay::Active()) {
+            g_asking = true;
+            PostMessageW(static_cast<HWND>(app::Window()), kShowConsent, 0, 0);
+            audio::SetMuted(true);
+            std::unique_lock lock(g_lock);
+            g_resume.wait(lock, [] { return !g_asking.load(); });
+            lock.unlock();
+            audio::SetMuted(false);
+        }
+    }
     static uint16_t prev = 0;
     if (!g_active) {
         uint16_t b = 0;
@@ -1744,6 +1907,7 @@ void Init() {
         LOGR("RECOMPLAUNCHER_MODE=%s: starting full screen", mode);
         app::Get().display_mode = app::DisplayMode::Fullscreen;
     }
+    shareshaders::Start();
 }
 
 }  // namespace overlay

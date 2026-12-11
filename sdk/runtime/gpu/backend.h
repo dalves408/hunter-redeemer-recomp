@@ -2,6 +2,8 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <string>
+#include <vector>
 
 #include "gpu/state.h"
 
@@ -69,5 +71,9 @@ inline std::atomic<bool> g_capture{false};
 // the shader builder (d3d11.cpp): true while it builds the listed shaders and the game should wait for it (20 or more
 // to build: a first start, or a new list); *done of *total built so far
 bool ShaderBuildStatus(int* done, int* total);
+// the shader keys this PC has that the shipped list lacks, each as "HRK1 <base64>" (the log's form), from index
+// `from` on: the ones read at startup, then each new one as the game first draws with it; *layout is the key
+// layout's line ("HRSHKEY1 <pixel key size> <fixed key size>"), so keys from another build are told apart
+std::vector<std::string> SharedShaderKeys(size_t from, std::string* layout);
 
 }  // namespace gpu

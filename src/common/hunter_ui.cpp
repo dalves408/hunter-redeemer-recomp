@@ -24,13 +24,14 @@ namespace hui {
 
 const char* const kPageName[kPages] = {"VIDEO", "CONTROLS"};
 const std::vector<int> kPageItems[kPages] = {{kScale, kMode, kWide, kVsync, kFps, kAa, kAniso, kTextures},
-                                             {kKeyboard, kRumble}};
+                                             {kKeyboard, kRumble, kShare}};
 
 namespace {
 
 const char* const kLabels[kItems] = {"Render scale", "Display mode",    "Widescreen",      "VSync",
                                      "Frame rate",   "Anti-aliasing",   "Anisotropic filter",
-                                     "Hi-res textures", "Keyboard and mouse", "Vibration"};
+                                     "Hi-res textures", "Keyboard and mouse", "Vibration",
+                                     "Share new shaders"};
 const char* const kScaleText[5] = {"1x  (Xbox, 480 lines)", "2x  (960)", "3x  (1440)", "4x  (1920)", "5x  (2400)"};
 const char* const kModeText[2] = {"Windowed", "Fullscreen"};
 const char* const kWideText[2] = {"Off  (4:3)", "On  (fills the screen)"};
@@ -67,7 +68,7 @@ int Count(int item, bool textures_installed) {
         case kScale: case kAniso: return 5;
         case kFps: return 4;
         case kTextures: return textures_installed ? 2 : 0;
-        case kMode: case kWide: case kVsync: case kAa: case kKeyboard: case kRumble: return 2;
+        case kMode: case kWide: case kVsync: case kAa: case kKeyboard: case kRumble: case kShare: return 2;
     }
     return 0;
 }
@@ -89,6 +90,7 @@ int Index(int item, const UiSettings& s) {
         case kTextures: return s.textures;
         case kKeyboard: return s.keyboard;
         case kRumble: return s.rumble;
+        case kShare: return s.share == 1;
     }
     return 0;
 }
@@ -104,6 +106,7 @@ std::string Text(int item, const UiSettings& s, bool textures_installed) {
         case kAniso: return kAnisoText[v];
         case kTextures: return textures_installed ? kOffOn[v] : "Not installed";
         case kVsync: case kKeyboard: case kRumble: return kOffOn[v];
+        case kShare: return s.share < 0 ? "Off  (asks at the next start)" : kOffOn[v];
     }
     return "";
 }
@@ -120,6 +123,7 @@ void Set(int item, UiSettings& s, int v) {
         case kTextures: s.textures = v; break;
         case kKeyboard: s.keyboard = v; break;
         case kRumble: s.rumble = v; break;
+        case kShare: s.share = v; break;
     }
 }
 
@@ -919,7 +923,8 @@ void DrawPanel(Surface& s, Panel& p, int x, int y, int u) {
         DeleteObject(fk);
         HFONT fn = Body(u * 46 / 100);
         HFONT fk2 = BodyBold(u * 46 / 100);
-        int half = (kKeyCount + 1) / 2, lh = u * 64 / 100, colw = l.body_w / 2;
+        int half = (kKeyCount + 1) / 2, colw = l.body_w / 2;
+        int lh = std::min(u * 64 / 100, ((8 - p.keys_slot) * u - u / 8 - u * 7 / 10) / half);  // above slot 8
         for (int k = 0; k < kKeyCount; k++) {
             int col = k / half, line = k % half;
             int kx = bx + col * colw, yy = ky + u * 7 / 10 + line * lh;
@@ -956,9 +961,10 @@ void DrawPanel(Surface& s, Panel& p, int x, int y, int u) {
 }
 
 SIZE DialogSize(int u) { return {u * 11, u * 5}; }
+SIZE DialogSize(const Dialog& d, int u) { return {u * d.width, u * 5 + (d.lines - 1) * u * 64 / 100}; }
 
 void DrawDialog(Surface& s, Dialog& d, int x, int y, int u) {
-    SIZE size = DialogSize(u);
+    SIZE size = DialogSize(d, u);
     d.rect = {x, y, x + size.cx, y + size.cy};
     VGradient(s, d.rect, kTop, kBottom);
     // the glyph large and faint behind, the title in fire
@@ -970,8 +976,12 @@ void DrawDialog(Surface& s, Dialog& d, int x, int y, int u) {
              ft, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     DeleteObject(ft);
     HFONT fm = Body(u * 56 / 100);
-    Text(s, {x + u / 2, y + u * 17 / 10, x + size.cx - u / 2, y + u * 27 / 10}, d.message, fm, kText,
-         DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    if (d.lines > 1)
+        Text(s, {x + u / 2, y + u * 16 / 10, x + size.cx - u / 2, y + u * 16 / 10 + d.lines * u * 64 / 100 + u / 4},
+             d.message, fm, kText, DT_LEFT | DT_TOP | DT_WORDBREAK);
+    else
+        Text(s, {x + u / 2, y + u * 17 / 10, x + size.cx - u / 2, y + u * 27 / 10}, d.message, fm, kText,
+             DT_LEFT | DT_VCENTER | DT_SINGLELINE);
     DeleteObject(fm);
     int bw = u * 3, bh = u * 9 / 10, gap = u / 3;
     int n = int(d.buttons.size());

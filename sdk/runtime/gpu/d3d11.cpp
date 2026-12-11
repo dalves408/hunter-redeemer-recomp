@@ -1156,6 +1156,17 @@ std::atomic<int> g_build_total{0}, g_build_done{0};
 std::atomic<bool> g_build_running{false}, g_build_wait{false};
 constexpr int kBuildWait = 20;  // this many or more to build: the game waits behind the panel
 
+// this PC's keys the shipped list lacks, as "HRK1 <base64>", for SharedShaderKeys
+std::mutex g_share_mu;
+std::vector<std::string> g_share;
+
+std::string KeyLine(uint8_t kind, const void* data, size_t size) {
+    std::vector<uint8_t> b(1 + size);
+    b[0] = kind;
+    std::memcpy(b.data() + 1, data, size);
+    return "HRK1 " + Base64(b.data(), b.size());
+}
+
 // compile flags and hash as D3D11Backend::Compile has them
 uint64_t SourceHash(const std::string& src, const char* entry, const char* profile) {
     uint64_t profile_seed = Hash(profile, std::strlen(profile));
@@ -1182,34 +1193,39 @@ void D3D11Backend::RecordKey(uint8_t kind, const void* data, size_t size) {
     std::fwrite(data, 1, size, keys_out_);
     std::fflush(keys_out_);
     // into this run's log as well, so a report sent right after a stutter carries the shader that caused it
+    std::string line = KeyLine(kind, data, size);
     static int live = 0;
-    if (live++ < 3000) {
-        std::vector<uint8_t> b(1 + size);
-        b[0] = kind;
-        std::memcpy(b.data() + 1, data, size);
-        LOGR("[SHADER-KEY] HRK1 %s", Base64(b.data(), b.size()).c_str());
-    }
+    if (live++ < 3000) LOGR("[SHADER-KEY] %s", line.c_str());
+    std::lock_guard share(g_share_mu);
+    g_share.push_back(std::move(line));
 }
 
 void D3D11Backend::StartShaderBuild() {
     std::filesystem::path dir = app::ExeDir();
     std::vector<KeyRecord> shipped, local;
     ReadKeys(dir / "shader_keys.bin", shipped);
-    bool have_local = ReadKeys(dir / "shader_keys_local.bin", local);
+    // the newest list the project published since this release, fetched by the game (src/common/shader_share.cpp)
+    // or put here by the player; counted as shipped
+    size_t from_release = shipped.size();
     std::unordered_set<uint64_t> shipped_hashes;
     for (const KeyRecord& r : shipped) shipped_hashes.insert(KeyHash(r.kind, r.data.data(), r.data.size()));
+    std::vector<KeyRecord> online;
+    ReadKeys(dir / "shader_keys_online.bin", online);
+    for (KeyRecord& r : online)
+        if (shipped_hashes.insert(KeyHash(r.kind, r.data.data(), r.data.size())).second) shipped.push_back(std::move(r));
+    bool have_local = ReadKeys(dir / "shader_keys_local.bin", local);
     // this PC's keys the shipped list lacks, into the log for reports
     int extra = 0, logged = 0;
     for (const KeyRecord& r : local) {
         if (shipped_hashes.count(KeyHash(r.kind, r.data.data(), r.data.size()))) continue;
         extra++;
+        std::string line = KeyLine(r.kind, r.data.data(), r.data.size());
         if (logged < 3000) {
-            std::vector<uint8_t> b(1 + r.data.size());
-            b[0] = r.kind;
-            std::memcpy(b.data() + 1, r.data.data(), r.data.size());
-            LOGR("[SHADER-KEY] HRK1 %s", Base64(b.data(), b.size()).c_str());
+            LOGR("[SHADER-KEY] %s", line.c_str());
             logged++;
         }
+        std::lock_guard share(g_share_mu);
+        g_share.push_back(std::move(line));
     }
     std::vector<KeyRecord> all;
     {
@@ -1227,7 +1243,8 @@ void D3D11Backend::StartShaderBuild() {
             std::fflush(keys_out_);
         }
     }
-    LOGR("shaders: %zu keys (%zu shipped, %d more from this PC)", all.size(), shipped.size(), extra);
+    LOGR("shaders: %zu keys (%zu shipped, %zu published since, %d more from this PC)", all.size(), from_release,
+         shipped.size() - from_release, extra);
     if (all.empty()) {
         WarmShaders();
         return;
@@ -4186,4 +4203,11 @@ std::unique_ptr<Backend> CreateBackend() { return std::make_unique<D3D11Backend>
 namespace gpu {
 // backend.h
 bool ShaderBuildStatus(int* done, int* total) { return BuildStatusNow(done, total); }
+
+std::vector<std::string> SharedShaderKeys(size_t from, std::string* layout) {
+    if (layout) *layout = "HRSHKEY1 " + std::to_string(sizeof(PixelKey)) + " " + std::to_string(sizeof(FixedKey));
+    std::lock_guard lock(g_share_mu);
+    if (from >= g_share.size()) return {};
+    return {g_share.begin() + ptrdiff_t(from), g_share.end()};
+}
 }  // namespace gpu
