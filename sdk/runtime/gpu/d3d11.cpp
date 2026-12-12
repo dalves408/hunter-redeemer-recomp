@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -47,6 +48,10 @@
 using Microsoft::WRL::ComPtr;
 
 namespace gpu {
+
+#ifdef HR_TESTING
+std::atomic<uint32_t> g_clip_frame{0};  // the debug clip's frame number, for logs that name frames
+#endif
 
 namespace {
 
@@ -645,6 +650,9 @@ private:
         float mul = 1;
     };
     void CapSave(const CapImage& img, const char* name);
+#ifdef HR_TESTING
+    void ClipStep(Target* t);
+#endif
     void CapSave(Target& t, const char* name);
 
     // targets
@@ -3916,6 +3924,90 @@ void LogPerf() {
     perf_frames = 0;
 }
 
+#ifdef HR_TESTING
+// Debug clip (testing builds): the last 3 seconds of frames, 960 wide, kept on the GPU and written to logs\clipN\ as
+// BMPs when Delete is pressed (or logs\clip.now appears, for scripted tests), with frames.txt naming each frame's
+// number, the one g_clip_frame gives the logs
+namespace {
+constexpr int kClip = 180;
+constexpr int kClipBmpHeader = 54;
+struct Clip {
+    ComPtr<ID3D11Texture2D> tex[kClip];
+    uint32_t frame[kClip] = {};
+    double when[kClip] = {};
+    uint32_t w = 0, h = 0, next = 0, count = 0;
+    bool held = false;
+} g_clip;
+auto g_clip_t0 = std::chrono::steady_clock::now();
+}  // namespace
+
+void D3D11Backend::ClipStep(Target* t) {
+    gpu::g_clip_frame.fetch_add(1);
+    if (!t || !t->res || !t->gw || !t->gh) return;
+    uint32_t w = 960, h = 960 * t->gh / t->gw;
+    if (w != g_clip.w || h != g_clip.h) {
+        for (auto& x : g_clip.tex) x.Reset();
+        g_clip.w = w;
+        g_clip.h = h;
+        g_clip.next = g_clip.count = 0;
+    }
+    uint32_t k = g_clip.next;
+    ComPtr<ID3D11Texture2D> d = Shrink(t->res.Get(), t->depth ? kDepthRead : t->fmt, w, h,
+                                       {.into = g_clip.tex[k].Get(), .mul = t->depth ? 1.f : t->range});
+    if (!d) return;
+    g_clip.tex[k] = d;
+    g_clip.frame[k] = gpu::g_clip_frame.load();
+    g_clip.when[k] = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_clip_t0).count();
+    g_clip.next = (k + 1) % kClip;
+    if (g_clip.count < kClip) g_clip.count++;
+    bool down = (GetAsyncKeyState(VK_DELETE) & 0x8000) != 0;
+    if (g_clip.frame[k] % 30 == 0 && std::filesystem::exists("logs/clip.now")) {
+        std::error_code e;
+        std::filesystem::remove("logs/clip.now", e);
+        down = true;
+        g_clip.held = false;
+    }
+    bool press = down && !g_clip.held;
+    g_clip.held = down;
+    if (!press) return;
+    std::filesystem::path dir;
+    for (int i = 1; i < 1000; i++) {
+        dir = std::filesystem::path("logs") / ("clip" + std::to_string(i));
+        if (!std::filesystem::exists(dir)) break;
+    }
+    std::error_code ec;
+    std::filesystem::create_directories(dir, ec);
+    LOGR("clip: saving %u frames to %s (frames %u..%u)", g_clip.count, dir.string().c_str(),
+         g_clip.frame[(g_clip.next + kClip - g_clip.count) % kClip], g_clip.frame[k]);
+    FILE* list = _wfopen((dir / "frames.txt").c_str(), L"w");
+    std::vector<uint8_t> px;
+    for (uint32_t i = 0; i < g_clip.count; i++) {
+        uint32_t s = (g_clip.next + kClip - g_clip.count + i) % kClip;
+        if (!g_clip.tex[s] || !ReadBack(g_clip.tex[s].Get(), w, h, px)) continue;
+        char name[64];
+        snprintf(name, sizeof name, "f%03u_%u.bmp", i, g_clip.frame[s]);
+        if (list) fprintf(list, "%s frame %u time %.3f\n", name, g_clip.frame[s], g_clip.when[s]);
+        FILE* f = _wfopen((dir / name).c_str(), L"wb");
+        if (!f) continue;
+        uint8_t hd[kClipBmpHeader] = {'B', 'M'};
+        auto put = [&](int o, uint32_t v) { std::memcpy(hd + o, &v, 4); };
+        put(2, kClipBmpHeader + uint32_t(px.size()));
+        put(10, kClipBmpHeader);
+        put(14, 40);
+        put(18, w);
+        put(22, uint32_t(-int32_t(h)));
+        hd[26] = 1;
+        hd[28] = 32;
+        put(34, uint32_t(px.size()));
+        fwrite(hd, 1, kClipBmpHeader, f);
+        fwrite(px.data(), 1, px.size(), f);
+        fclose(f);
+    }
+    if (list) fclose(list);
+    LOGR("clip: saved %s", dir.string().c_str());
+}
+#endif  // HR_TESTING
+
 void D3D11Backend::Present(const Surface& front) {
     PerfScope perf_present{g_perf.present};
     if (cap_) {
@@ -3927,6 +4019,9 @@ void D3D11Backend::Present(const Surface& front) {
     Target* t = EnsureTarget(front, false);
     if (t && LatchCpuWrite(*t)) UploadTarget(*t, front);
     if (t) Resolve(*t);
+#ifdef HR_TESTING
+    ClipStep(t);
+#endif
     if (ramp_dirty_) UploadGammaRamp();
     DrawFrame(t);
     DeliverReports();

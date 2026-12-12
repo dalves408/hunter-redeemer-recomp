@@ -10,6 +10,7 @@
 //
 // Addresses worth knowing: main 0x9DEF0 (frame loop at 0x9DF60), the intro movie loop 0x71C00 (BinkWait 0x21B3D0,
 // frame draw and swap 0x71810), the renderer's swap method 0x1AF6F0.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -329,6 +330,16 @@ X86_FUNC(sub_0014E7B0) {
 // Otherwise it took the pose of the weapon model's "muzzleR" node, which the animations hold to eight directions, so
 // shots fired running or with the mouse went out eight ways. For the player that check now says yes, so every shot
 // goes where the hunter faces.
+#ifdef HR_TESTING
+namespace gpu {
+extern std::atomic<uint32_t> g_clip_frame;  // sdk/runtime/gpu/d3d11.cpp
+}
+namespace hitlog {
+void Shot(uint8_t* base, uint32_t p);
+void Frame(uint8_t* base);
+}
+#endif
+
 // --- crossbow bolts: start where they are launched, gone when they expire -------------------------------------------
 //
 // The Judge's crossbow fires from two pooled shots (vtable 0x2B7B58) in turn. A shot flies from its start (+0xCC,
@@ -376,14 +387,30 @@ X86_FUNC(sub_0007BB00) {
     uint32_t p = ctx.ecx;
     __imp__sub_0007BB00(ctx, base);
     ShotStart(base, p);
+#ifdef HR_TESTING
+    hitlog::Shot(base, p);
+#endif
 }
 
 X86_EXTERN_FUNC(__imp__sub_00023D10);
 X86_FUNC(sub_00023D10) {
     uint32_t ret = X86_MEM32(ctx.esp), self = ctx.ecx;
     __imp__sub_00023D10(ctx, base);
-    if (ret == 0x88470u && self >= 0x10000 && self < 0x4000000 && X86_MEM32(self) == 0x2BB4ECu) ctx.eax = 1;
+    if (ret == 0x88470u && self >= 0x10000 && self < 0x4000000 && X86_MEM32(self) == 0x2BB4ECu) {
+#ifdef HR_TESTING
+        uint32_t tg = X86_MEM32(self + 0x108C);
+        LOGR("hit aim f%u hunter %08X was %u shot dir %.3f %.3f %.3f aim %.3f %.3f %.3f at %.2f %.2f %.2f target %08X%s",
+             gpu::g_clip_frame.load(), self, ctx.eax, X86_MEMF32(self + 0xBB0), X86_MEMF32(self + 0xBB4),
+             X86_MEMF32(self + 0xBB8), X86_MEMF32(self + 0xB98), X86_MEMF32(self + 0xB9C), X86_MEMF32(self + 0xBA0),
+             X86_MEMF32(self + 0xFF8), X86_MEMF32(self + 0xFFC), X86_MEMF32(self + 0x1000), tg,
+             tg >= 0x10000 && tg < 0x4000000 ? "" : " none");
+#endif
+        ctx.eax = 1;
+    }
     SpentBolts(base);
+#ifdef HR_TESTING
+    hitlog::Frame(base);
+#endif
 }
 
 // --- aim assist (settings: aim_assist, a share of the game's own) ------------------------------------------------------
@@ -442,6 +469,24 @@ X86_FUNC(sub_000A8F40) {
         }
     }
     __imp__sub_000A8F40(ctx, base);
+#ifdef HR_TESTING
+    {
+        static uint32_t last_f = 0;
+        uint32_t tg = self >= 0x10000 && self < 0x4000000 ? X86_MEM32(self + 0x108C) : 0;
+        uint32_t f = gpu::g_clip_frame.load();
+        if (tg >= 0x10000 && tg < 0x4000000 && f / 30 != last_f / 30) {
+            last_f = f;
+            uint32_t nd = X86_MEM32(tg + 0x24);
+            bool ok = nd >= 0x10000 && nd < 0x4000000;
+            LOGR("hit target f%u hunter %08X target %08X at %.2f %.2f %.2f node %08X flags %08X size %.3f gun %.2f %.2f %.2f "
+                 "dir %.3f %.3f %.3f",
+                 f, self, tg, X86_MEMF32(tg + 0xFF8), X86_MEMF32(tg + 0xFFC), X86_MEMF32(tg + 0x1000), nd,
+                 ok ? X86_MEM32(nd + 4) : 0, ok ? X86_MEMF32(nd + 0x24) : 0.f, X86_MEMF32(self + 0xBBC),
+                 X86_MEMF32(self + 0xBC0), X86_MEMF32(self + 0xBC4), X86_MEMF32(self + 0xBB0), X86_MEMF32(self + 0xBB4),
+                 X86_MEMF32(self + 0xBB8));
+        }
+    }
+#endif
 }
 
 #ifdef HR_TESTING  // scripts\build.ps1 -Testing only: never in a build players get
@@ -487,11 +532,137 @@ X86_FUNC(sub_0004BA30) {
 }
 
 X86_EXTERN_FUNC(__imp__sub_0006AE60);
+namespace hitlog {
+uint32_t g_spawn = 0;  // the character 0x6AE60 is setting up
+}
 X86_FUNC(sub_0006AE60) {
+    hitlog::g_spawn = X86_MEM32(ctx.esp + 8);
     g_ohk_spawn = hunter::g_one_hit_kills && HostileToHunters(base, X86_MEM32(ctx.esp + 8));
     __imp__sub_0006AE60(ctx, base);
     if (g_ohk_addr) X86_MEMF32(g_ohk_addr) = g_ohk_saved;
     g_ohk_spawn = false;
     g_ohk_addr = 0;
+    hitlog::g_spawn = 0;
+}
+
+// --- hit log (testing): every hostile character's health drops, and how close each shot's path comes to them ---------
+//
+// A character's health sits in a component (its maximum at +0x10, its current health at +0x18) that 0x6AE60 fills
+// through 0x17ED0 (returning to 0x6AEEF) as the character appears. Shots are those 0x7BB00 launches: their path each
+// frame runs from its last place to the new one: +0x520 for bullets, +0x3F0 for the crossbow bolts. Logged: "hp" when a character's health falls, "near" when a shot's path passes
+// within 1.5 units of a living hostile character (sideways and height apart), with the frame number of the
+// debug clip (logs\clipN, Delete).
+namespace gpu {
+extern std::atomic<uint32_t> g_clip_frame;  // sdk/runtime/gpu/d3d11.cpp
+}
+namespace hitlog {
+namespace {
+struct Foe { uint32_t actor = 0, vt = 0, comp = 0; float hp = 0; };
+Foe g_foes[96];
+struct Track { uint32_t p = 0, vt = 0, f0 = 0, owner = 0; bool bolt = false; float last[3] = {}; };
+Track g_shots[16];
+uint32_t g_shot_n = 0, g_frame = ~0u;
+bool Ptr(uint32_t a) { return a >= 0x10000 && a < 0x4000000; }
+// the closest points of segment a-b to the vertical line through c: sideways distance, the segment's height there
+void Near(const float* a, const float* b, const float* c, float& side, float& z, float& t) {
+    float dx = b[0] - a[0], dy = b[1] - a[1];
+    float l = dx * dx + dy * dy;
+    t = l > 1e-8f ? std::clamp(((c[0] - a[0]) * dx + (c[1] - a[1]) * dy) / l, 0.0f, 1.0f) : 0.0f;
+    float px = a[0] + dx * t - c[0], py = a[1] + dy * t - c[1];
+    side = std::sqrt(px * px + py * py);
+    z = a[2] + (b[2] - a[2]) * t;
+}
+}  // namespace
+void Shot(uint8_t* base, uint32_t p) {
+    if (!Ptr(p)) return;
+    Track& s = g_shots[g_shot_n++ % 16];
+    s = {};
+    s.p = p;
+    s.vt = X86_MEM32(p);
+    s.f0 = gpu::g_clip_frame.load();
+    s.bolt = s.vt == 0x2B7B58u && X86_MEM32(p + 0x3F0) == X86_MEM32(p + 0x2F0);
+    uint32_t w = X86_MEM32(p + 0x5AC);
+    s.owner = Ptr(w) ? X86_MEM32(w + 0x50) : 0;
+    for (int i = 0; i < 3; i++) s.last[i] = X86_MEMF32(p + 0x2F0 + 4 * i);
+    LOGR("hit shot %08X vt %08X f%u owner %08X from %.2f %.2f %.2f%s", p, s.vt, s.f0, s.owner, s.last[0], s.last[1],
+         s.last[2], s.bolt ? " bolt" : "");
+}
+void Frame(uint8_t* base) {
+    uint32_t f = gpu::g_clip_frame.load();
+    if (f == g_frame) return;
+    g_frame = f;
+    for (Foe& e : g_foes) {
+        if (!e.actor) continue;
+        if (!Ptr(e.actor) || X86_MEM32(e.actor) != e.vt || !Ptr(e.comp)) { e.actor = 0; continue; }
+        float hp = X86_MEMF32(e.comp + 0x18);
+        if (hp < e.hp)
+            LOGR("hit hp f%u foe %08X %.1f>%.1f at %.2f %.2f %.2f", f, e.actor, e.hp, hp, X86_MEMF32(e.actor + 0xFF8),
+                 X86_MEMF32(e.actor + 0xFFC), X86_MEMF32(e.actor + 0x1000));
+        e.hp = hp;
+    }
+    for (Track& s : g_shots) {
+        if (!s.p) continue;
+        if (f - s.f0 > 120 || !Ptr(s.p) || X86_MEM32(s.p) != s.vt) { s.p = 0; continue; }
+        float a[3], b[3];
+        if (s.bolt) {
+            for (int i = 0; i < 3; i++) { a[i] = s.last[i]; b[i] = X86_MEMF32(s.p + 0x3F0 + 4 * i); }
+            if (b[2] < -100) { s.p = 0; continue; }  // spent (SpentBolts)
+        } else {
+            for (int i = 0; i < 3; i++) { a[i] = s.last[i]; b[i] = X86_MEMF32(s.p + 0x520 + 4 * i); }
+            if (!b[0] && !b[1] && !b[2]) continue;
+        }
+        for (int i = 0; i < 3; i++) s.last[i] = b[i];
+        for (Foe& e : g_foes) {
+            if (!e.actor || e.hp <= 0 || !X86_MEM32(e.actor + 0xFF4)) continue;
+            float c[3] = {X86_MEMF32(e.actor + 0xFF8), X86_MEMF32(e.actor + 0xFFC), X86_MEMF32(e.actor + 0x1000)};
+            float side, z, t;
+            Near(a, b, c, side, z, t);
+            if (side < 1.5f)
+                LOGR("hit near f%u shot %08X +%u foe %08X side %.2f shot z %.2f foe z %.2f hp %.1f seg %.2f %.2f>%.2f %.2f",
+                     f, s.p, f - s.f0, e.actor, side, z, c[2], e.hp, a[0], a[1], b[0], b[1]);
+        }
+    }
+}
+}  // namespace hitlog
+
+// the shot's frame as 0x88280 builds it (0x114D0 from 0x8851B): the muzzle's place and the owner's +0xBB0 direction
+X86_EXTERN_FUNC(__imp__sub_000114D0);
+X86_FUNC(sub_000114D0) {
+    if (X86_MEM32(ctx.esp) == 0x88520u) {
+        uint32_t a = ctx.esp + 8;
+        float dl = std::sqrt(X86_MEMF32(a + 12) * X86_MEMF32(a + 12) + X86_MEMF32(a + 16) * X86_MEMF32(a + 16) +
+                             X86_MEMF32(a + 20) * X86_MEMF32(a + 20));
+        uint32_t w = X86_MEM32(ctx.esi + 0x5AC), o = w >= 0x10000 && w < 0x4000000 ? X86_MEM32(w + 0x50) : 0;
+        bool ok = o >= 0x10000 && o < 0x4000000;
+        uint32_t tg = ok ? X86_MEM32(o + 0x108C) : 0;
+        uint32_t nd = tg >= 0x10000 && tg < 0x4000000 ? X86_MEM32(tg + 0x24) : 0;
+        bool nok = nd >= 0x10000 && nd < 0x4000000;
+        LOGR("hit muzzle f%u dir %.3f %.3f %.3f (down %.1f deg) owner %08X vt %08X ctl %08X at %.2f %.2f %.2f gun %.2f %.2f "
+             "%.2f target %08X at %.2f %.2f %.2f node %08X size %.3f",
+             gpu::g_clip_frame.load(), X86_MEMF32(a + 12), X86_MEMF32(a + 16), X86_MEMF32(a + 20),
+             dl > 1e-6f ? -std::asin(X86_MEMF32(a + 20) / dl) * 57.29578f : 0.f, o, ok ? X86_MEM32(o) : 0,
+             ok ? X86_MEM32(o + 0x1028) : 0, ok ? X86_MEMF32(o + 0xFF8) : 0.f, ok ? X86_MEMF32(o + 0xFFC) : 0.f,
+             ok ? X86_MEMF32(o + 0x1000) : 0.f, ok ? X86_MEMF32(o + 0xBBC) : 0.f, ok ? X86_MEMF32(o + 0xBC0) : 0.f,
+             ok ? X86_MEMF32(o + 0xBC4) : 0.f, tg, nd ? X86_MEMF32(tg + 0xFF8) : 0.f, nd ? X86_MEMF32(tg + 0xFFC) : 0.f,
+             nd ? X86_MEMF32(tg + 0x1000) : 0.f, nd, nok ? X86_MEMF32(nd + 0x24) : 0.f);
+    }
+    __imp__sub_000114D0(ctx, base);
+}
+
+X86_EXTERN_FUNC(__imp__sub_00017ED0);
+X86_FUNC(sub_00017ED0) {
+    uint32_t ret = X86_MEM32(ctx.esp), comp = ctx.ecx;
+    __imp__sub_00017ED0(ctx, base);
+    if (ret != 0x6AEEFu || !hitlog::g_spawn || !HostileToHunters(base, hitlog::g_spawn)) return;
+    for (auto& e : hitlog::g_foes)
+        if (!e.actor || e.actor == hitlog::g_spawn) {
+            e.actor = hitlog::g_spawn;
+            e.vt = X86_MEM32(e.actor);
+            e.comp = comp;
+            e.hp = X86_MEMF32(comp + 0x18);
+            LOGR("hit foe %08X vt %08X hp %.1f at %.2f %.2f %.2f", e.actor, e.vt, e.hp, X86_MEMF32(e.actor + 0xFF8),
+                 X86_MEMF32(e.actor + 0xFFC), X86_MEMF32(e.actor + 0x1000));
+            return;
+        }
 }
 #endif  // HR_TESTING
