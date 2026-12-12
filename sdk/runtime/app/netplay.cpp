@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "app/app.h"
+#include "app/memcard.h"
 #include "app/chatq.h"
 #include "app/lobby.h"
 #include "core/log.h"
@@ -49,6 +50,8 @@ enum Type : uint8_t { kHello = 1, kHelloAck, kJoin, kWelcome, kInput, kBye, kLef
 constexpr int kChunk = 1024;     // bytes of a save file per packet
 constexpr int kWindow = 64;      // save chunks asked for at once
 constexpr uint32_t kManifest = 0xFFFFFFFFu;
+constexpr uint32_t kCardBase = 0xFFFFFF00u;  // + port: that player's memory unit (memcard::Pack), asked like a save file
+bool IsCard(uint32_t file) { return file >= kCardBase && file < kCardBase + 4; }
 enum class Mode { Off, Host, Join };
 
 struct Peer {
@@ -122,6 +125,12 @@ struct State {
     uint32_t dl_left = 0;
     std::atomic<bool> receiving{false}, saves_in{false}, got_input{false};
     std::atomic<int> save_done{0}, save_total{0};
+    // the memory units: each player's own, the others' copied into cards_dir (<hdd>_cards\<port + 1>)
+    std::filesystem::path cards_dir;
+    std::vector<uint8_t> card[kPorts];       // as sent; a guest has only its own
+    bool card_ok[kPorts] = {};               // a card in that port's controller
+    std::atomic<bool> cards_ready{false};    // card[] may be served (host: all in; guest: its own packed)
+    std::atomic<bool> cards_done{false};     // the cards were passed round: CardFolder answers from card_ok
 };
 
 State* g = nullptr;
@@ -463,6 +472,7 @@ void MakeManifest() {
         SaveFile f;
         f.path = fs::relative(it->path(), g->data_dir, ec).generic_string();
         if (ec || f.path.empty() || f.path.size() > 400) continue;
+        if (f.path == "MU" || f.path.rfind("MU/", 0) == 0) continue;  // the memory units travel apart (memcard.h)
         f.dir = it->is_directory(ec);
         if (!f.dir) {
             f.size = it->file_size(ec);
@@ -495,7 +505,17 @@ void ServeSave(int pi, uint32_t file, uint32_t c) {
     uint8_t b[28 + kChunk];
     uint64_t total = 0, off = uint64_t(c) * kChunk;
     int len = 0;
-    if (file == kManifest) {
+    if (IsCard(file)) {
+        // ours (a guest's, to the host) or anyone's once the host has them all; an empty one: no card
+        int p = int(file - kCardBase);
+        if (!g->cards_ready.load(std::memory_order_acquire)) return;
+        if (g->mode == Mode::Join && !(g->local & (1u << p))) return;
+        total = g->card[p].size();
+        if (off < total) {
+            len = int(std::min<uint64_t>(kChunk, total - off));
+            std::memcpy(b + 28, g->card[p].data() + off, size_t(len));
+        }
+    } else if (file == kManifest) {
         // not built yet: no answer, the guest asks again (an empty list would send it off on its own saves)
         if (!g->manifest_ready.load(std::memory_order_acquire)) return;
         total = g->manifest.size();
@@ -554,8 +574,8 @@ void Pump() {
     }
 }
 
-// guest, main thread: one file from the host; false if the host is gone
-bool Download(uint32_t file, uint64_t size, std::vector<uint8_t>& out) {
+// main thread: one file from a peer (a guest: the host); false if it is gone
+bool Download(uint32_t file, uint64_t size, std::vector<uint8_t>& out, int from = 0) {
     {
         std::lock_guard<std::mutex> l(g->m);
         g->dl_file = file;
@@ -593,14 +613,14 @@ bool Download(uint32_t file, uint64_t size, std::vector<uint8_t>& out) {
                 Header(h, kSaveReq);
                 Put32(h + 12, file);
                 Put32(h + 16, uint32_t(c));
-                SendAll(h, 20);
+                SendTo(from, h, 20);
                 sent[c] = now;
                 flying++;
             }
             g->wake.wait_for(l, std::chrono::milliseconds(3));
         }
         Pump();
-        if (g->pr[0].gone || int32_t(Ms() - g->pr[0].heard) > int32_t(kGiveUpMs)) return false;
+        if (g->pr[from].gone || int32_t(Ms() - g->pr[from].heard) > int32_t(kGiveUpMs)) return false;
     }
 }
 
@@ -895,11 +915,11 @@ void Thread() {
                 g->got_input = true;
                 break;
             case kSaveReq:
-                if (g->mode != Mode::Host || n < 20 || Get32(b + 8) != g->session || pi < 0) break;
-                ServeSave(pi, Get32(b + 12), Get32(b + 16));
+                if (n < 20 || Get32(b + 8) != g->session || pi < 0) break;
+                if (g->mode == Mode::Host || IsCard(Get32(b + 12))) ServeSave(pi, Get32(b + 12), Get32(b + 16));
                 break;
-            case kSaveData:
-                if (g->mode != Mode::Join || n < 28 || Get32(b + 8) != g->session) break;
+            case kSaveData:  // the host's saves to a guest; a guest's memory unit to the host
+                if (n < 28 || Get32(b + 8) != g->session || pi < 0) break;
                 GotSave(Get32(b + 12), Get32(b + 16), Get64(b + 20), b + 28, n - 28);
                 break;
             case kSaveDone:
@@ -1039,11 +1059,14 @@ bool Active() {
 }
 
 void HostWaitForSaves();
+void HostCards();
+void GuestCards();
 
 std::string DataDir(const std::string& normal) {
     if (!Active()) return normal;
     g->data_dir = std::filesystem::path(normal);
     if (g->mode == Mode::Host) {
+        g->cards_dir = std::filesystem::path(normal + "_cards");
         if (!std::getenv("HR_NETPLAY_OWN_SAVES") && !g->manifest_ready) {
             MakeManifest();
             // the guests came in before the list was ready: boot once they have the saves
@@ -1052,6 +1075,7 @@ std::string DataDir(const std::string& normal) {
         return normal;
     }
     g->online_dir = std::filesystem::path(normal + "_online");
+    g->cards_dir = std::filesystem::path(normal + "_cards");
     return std::getenv("HR_NETPLAY_OWN_SAVES") ? normal : normal + "_online";
 }
 
@@ -1078,7 +1102,15 @@ void Connect() {
     // not connected yet: the first frame waits on (and gives up there)
     if (!g->connected || std::getenv("HR_NETPLAY_OWN_SAVES")) return;
     if (g->mode == Mode::Join) {
+        // our memory units, for the host to ask for while we take its saves
+        for (int p = 0; p < kPorts; p++)
+            if (g->local & (1u << p)) {
+                g->card[p] = app::memcard::Pack(app::memcard::Saves());
+                g->card_ok[p] = true;
+            }
+        g->cards_ready.store(true, std::memory_order_release);
         ReceiveSaves();
+        if (g->saves_in) GuestCards();
         return;
     }
     // the host boots once every guest has its saves (the files are read as they are now); not listed yet: DataDir
@@ -1098,9 +1130,67 @@ void HostWaitForSaves() {
         if (all) break;
         g->wake.wait_for(l, std::chrono::milliseconds(15));
     }
+    HostCards();
     g->receiving = false;
     if (g->srv_f) std::fclose(g->srv_f);
     g->srv_f = nullptr;
+}
+
+// host, main thread, every guest has the saves: each guest's own saves in as its card, then served to all
+void HostCards() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::remove_all(g->cards_dir, ec);
+    for (int p = 0; p < kPorts; p++) {
+        if (!(Used() & (1u << p))) continue;
+        std::vector<uint8_t> blob;
+        if (!(g->local & (1u << p))) {  // ours: none, our saves are the hard disk
+            int from = -1;
+            for (int i = 0; i < g->npr; i++)
+                if (g->pr[i].mask & (1u << p)) from = i;
+            if (from < 0 || g->pr[from].gone || !Download(kCardBase + uint32_t(p), ~0ull, blob, from) ||
+                !app::memcard::Unpack(blob, g->cards_dir / std::to_string(p + 1)))
+                blob.clear();
+        }
+        g->card_ok[p] = !blob.empty();
+        LOGR("netplay: port %d's memory unit: %s", p + 1,
+             blob.empty() ? "none" : (std::to_string(blob.size() / 1024) + " KB").c_str());
+        g->card[p].swap(blob);
+    }
+    g->cards_done = true;
+    g->cards_ready.store(true, std::memory_order_release);
+}
+
+// guest, main thread, the saves in: the others' memory units from the host (it answers once it has them all)
+void GuestCards() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::remove_all(g->cards_dir, ec);
+    for (int p = 0; p < kPorts; p++) {
+        if (!(Used() & (1u << p)) || (g->local & (1u << p))) continue;
+        std::vector<uint8_t> blob;
+        if (!Download(kCardBase + uint32_t(p), ~0ull, blob)) {
+            LOGR("netplay: the host left while sending the memory units");
+            return;
+        }
+        g->card_ok[p] = !blob.empty() && app::memcard::Unpack(blob, g->cards_dir / std::to_string(p + 1));
+        LOGR("netplay: port %d's memory unit: %s", p + 1,
+             g->card_ok[p] ? (std::to_string(blob.size() / 1024) + " KB").c_str() : "none");
+    }
+    g->cards_done = true;
+}
+
+int CardFolder(int port, std::filesystem::path& dir) {
+    if (!Active() || !g->connected) return 0;
+    if (!g->cards_done || port < 0 || port >= kPorts || !(Used() & (1u << port))) return -1;
+    if (g->local & (1u << port)) {
+        if (g->mode == Mode::Host) return -1;  // the host's players: their saves are the hard disk
+        dir = app::memcard::Saves();
+        return 1;
+    }
+    if (!g->card_ok[port]) return -1;
+    dir = g->cards_dir / std::to_string(port + 1);
+    return 1;
 }
 
 int LocalController(int port) {
@@ -1181,7 +1271,15 @@ void Pads(uint32_t f, input::Pad out[4]) {
                     if (Used() & (1u << p)) Unpack(g->in[f % kRing][p], out[p]);
                 }
                 // the cameras this frame widen by the host's class, on every PC alike
-                app::g_camera_wide_frame = app::CameraWide((g->in[f % kRing][0][0] >> 1) & 3);
+                int cls = (g->in[f % kRing][0][0] >> 1) & 3;
+                app::g_camera_wide_frame = app::CameraWide(cls);
+                static int last_cls = -1;
+                if (cls != last_cls) {
+                    static const char* const kClass[4] = {"not widened", "gameplay", "a menu", "?"};
+                    LOGR("netplay: frame %u: the host's screen is %s, cameras x%.3f", f, kClass[cls],
+                         app::g_camera_wide_frame.load());
+                    last_cls = cls;
+                }
                 break;
             }
             g->wait_port = Ctz(miss);

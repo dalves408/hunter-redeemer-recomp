@@ -60,6 +60,7 @@ void Load() {
     s.rumble = t["vibration"].value_or(s.rumble);
     s.widescreen = t["widescreen"].value_or(s.widescreen);
     s.keyboard = t["keyboard"].value_or(s.keyboard);
+    s.memory_cards = t["memory_cards"].value_or(s.memory_cards);
     s.join_ip = t["join_ip"].value_or(s.join_ip);
     s.online_role = std::min(t["online_role"].value_or(s.online_role), 1u);
     s.online_name = t["online_name"].value_or(s.online_name);
@@ -93,6 +94,7 @@ toml::table Table() {
                   {"vibration", s.rumble},
                   {"widescreen", s.widescreen},
                   {"keyboard", s.keyboard},
+                  {"memory_cards", s.memory_cards},
                   {"join_ip", s.join_ip},
                   {"online_role", int64_t(s.online_role)},
                   {"online_name", s.online_name},

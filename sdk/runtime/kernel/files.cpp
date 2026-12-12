@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cctype>
+#include <cwchar>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -23,6 +24,7 @@ namespace {
 std::mutex g_links_lock;
 std::map<std::string, std::string> g_links;    // upper case "\??\D:" -> "\Device\CdRom0"
 std::map<std::string, fs::path> g_devices;     // upper case device -> host directory
+std::map<std::string, uint64_t> g_capacity;    // upper case device -> its size in bytes (memory units)
 constexpr char kCdRom[] = "\\DEVICE\\CDROM0";
 
 std::string Upper(std::string s) {
@@ -253,6 +255,48 @@ void MountDefaults(const std::string& game_dir, const std::string& data_dir) {
     const Disc* disc = MountedDisc();
     LOGI("files: D: is %s, hard disk under %s", disc ? disc->Path().string().c_str() : game_dir.c_str(), data_dir.c_str());
 }
+
+void MountDevice(const std::string& device, const std::string& dir, uint64_t capacity) {
+    std::lock_guard<std::mutex> lock(g_links_lock);
+    std::string key = Upper(Normalize(device));
+    std::error_code ec;
+    fs::create_directories(fs::u8path(dir), ec);
+    g_devices[key] = fs::u8path(dir);
+    g_capacity[key] = capacity;
+    LOGI("files: %s is %s", device.c_str(), dir.c_str());
+}
+
+void UnmountDevice(const std::string& device) {
+    std::lock_guard<std::mutex> lock(g_links_lock);
+    std::string key = Upper(Normalize(device));
+    g_devices.erase(key);
+    g_capacity.erase(key);
+}
+
+namespace {
+
+// a memory unit's size and use in 16 KiB clusters, as FATX counts them (a folder takes one), from what its folder
+// holds: the same files give the same numbers on every PC (online play compares the game's data)
+bool UnitSpace(const fs::path& host, uint64_t& total, uint64_t& used) {
+    std::lock_guard<std::mutex> lock(g_links_lock);
+    std::wstring h = host.wstring();
+    for (auto& [key, cap] : g_capacity) {
+        std::wstring d = g_devices[key].wstring();
+        if (h.size() < d.size() || _wcsnicmp(h.c_str(), d.c_str(), d.size()) != 0) continue;
+        if (h.size() > d.size() && h[d.size()] != L'\\' && h[d.size()] != L'/') continue;
+        total = cap / 16384;
+        used = 1;  // the root
+        std::error_code ec;
+        for (auto it = fs::recursive_directory_iterator(d, ec); !ec && it != fs::recursive_directory_iterator();
+             it.increment(ec))
+            used += it->is_directory(ec) ? 1 : (it->file_size(ec) + 16383) / 16384;
+        used = std::min(used, total);
+        return true;
+    }
+    return false;
+}
+
+}  // namespace
 
 bool CreateSymbolicLink(const std::string& link, const std::string& target) {
     std::lock_guard<std::mutex> lock(g_links_lock);
@@ -651,6 +695,18 @@ KERNEL_EXPORT(226, NtSetInformationFile, 5) {
 KERNEL_EXPORT(218, NtQueryVolumeInformationFile, 5) {
     uint32_t iosb = a[1], out = a[2], len = a[3], cls = a[4];
     std::memset(HostPtr(out), 0, len);
+    // a memory unit: its own size and what is left of it
+    uint64_t unit_total = 0, unit_used = 0;
+    if (cls == 3 || cls == 7)
+        if (auto f = FileFromHandle(a[0]); f && !f->entry && UnitSpace(f->host, unit_total, unit_used)) {
+            W64(out, unit_total);
+            W64(out + 8, unit_total - unit_used);
+            if (cls == 7) W64(out + 0x10, unit_total - unit_used);
+            W32(out + (cls == 7 ? 0x18 : 0x10), 32);
+            W32(out + (cls == 7 ? 0x1C : 0x14), 512);
+            IoStatus(iosb, kSuccess, cls == 7 ? 0x20 : 0x18);
+            return kSuccess;
+        }
     switch (cls) {
         // A real Xbox's E: partition is under 5 GB with less than 4 GB free. Games keep free bytes in 32 bits
         // (Hunter: Redeemer's save check read 8 GiB as 0 and refused to save: "-49989 blocks are required"), so

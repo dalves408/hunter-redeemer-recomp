@@ -18,6 +18,7 @@
 #include <imgui.h>
 #include <backends/imgui_impl_win32.h>
 
+#include "app/memcard.h"
 #include "app/netplay.h"
 #include "app/app.h"
 #include "core/input.h"
@@ -320,6 +321,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     std::wstring hdd = app::Instance() > 1 ? L"hdd" + std::to_wstring(app::Instance()) : L"hdd";
     if (app::Instance())
         SetWindowTextW(app::g_hwnd, (std::wstring(app::kGame.title) + L" [" + std::to_wstring(app::Instance()) + L"]").c_str());
+    app::memcard::SetHome(app::ExeDir() / hdd);
     std::string data_dir = netplay::DataDir((app::ExeDir() / hdd).string());
     netplay::Connect();
     if (!kernel::Boot(std::move(game.xbe), IMAGE_XBE, game.dir.string(), data_dir)) {

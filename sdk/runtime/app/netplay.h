@@ -16,6 +16,7 @@
 // The host's save folder is everyone's: a guest plays on a copy of it (<hdd>_online), its own saves untouched.
 #pragma once
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -35,6 +36,9 @@ void Pads(uint32_t f, input::Pad out[4]);
 void NoteHash(uint32_t f, uint64_t h);
 // the controller on this PC that plays a game port, -1 if a player on another PC does
 int LocalController(int port);
+// the memory unit in a game port's controller online (memcard.h): 1 its folder in dir, -1 none, 0 not online (the
+// PC's own settings and cards). Each player's card is theirs: the others get a copy as the saves come in.
+int CardFolder(int port, std::filesystem::path& dir);
 // one line for the screen: ping, delay, waiting, out of sync
 const char* Status();
 

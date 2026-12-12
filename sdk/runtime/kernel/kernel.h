@@ -218,6 +218,9 @@ void Hold(uint64_t ns);             // that much real time passed that virtual t
 // files
 void MountDefaults(const std::string& game_dir, const std::string& data_dir);
 bool CreateSymbolicLink(const std::string& link, const std::string& target);
+// a device of its own on a host folder (a memory unit: "\Device\MU_0"), reporting `capacity` bytes in all
+void MountDevice(const std::string& device, const std::string& dir, uint64_t capacity);
+void UnmountDevice(const std::string& device);
 bool DeleteSymbolicLink(const std::string& link);
 std::string QuerySymbolicLink(const std::string& link);
 std::string ResolvePath(const std::string& xbox_path, uint32_t root_handle);  // host path or empty

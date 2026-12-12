@@ -1,6 +1,7 @@
 // XAPI functions that talk to hardware: controller ports and the hard disk cache partition
 #include <chrono>
 
+#include "app/memcard.h"
 #include "app/det.h"
 #include "core/input.h"
 #include "xdk/hle.h"
@@ -40,6 +41,18 @@ void UpdatePorts() {
         W32(kGamepadType + XDK_XPP_Changed, R32(kGamepadType + XDK_XPP_Changed) | (cur ^ old));
         W32(kGamepadType + XDK_XPP_Current, cur);
         LOGI("xapi: controller ports now %X", cur);
+    }
+    // a memory unit in the top slot of each controller that has one (memcard.h): bit = port
+    if constexpr (HAS_XPP_MemoryUnitType != 0) {
+        uint32_t mu = 0;
+        for (int p = 0; p < 4; p++)
+            if ((cur & (1u << p)) && app::memcard::Inserted(p)) mu |= 1u << p;
+        uint32_t was = R32(kMemoryUnitType + XDK_XPP_Current);
+        if (mu != was) {
+            W32(kMemoryUnitType + XDK_XPP_Changed, R32(kMemoryUnitType + XDK_XPP_Changed) | (mu ^ was));
+            W32(kMemoryUnitType + XDK_XPP_Current, mu);
+            LOGI("xapi: memory units now %X", mu);
+        }
     }
 }
 

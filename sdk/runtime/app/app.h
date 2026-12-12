@@ -31,6 +31,7 @@ struct Settings {
     bool rumble = true;              // controller vibration
     bool widescreen = true;          // a 4:3 game drawn wider to fill the screen (its hooks widen the cameras)
     bool keyboard = true;            // keyboard and mouse play as controller 1, beside a pad there
+    bool memory_cards = false;       // offline: a memory unit in each controller (memcard.h; online: the guests' saves)
     std::string join_ip;                   // co-op: a host past the LAN the system link search also asks
     // online play (F1's ONLINE tab, lobby.h)
     uint32_t online_role = 0;              // 0 host, 1 join
