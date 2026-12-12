@@ -38,14 +38,16 @@ def main():
 
     have_release = gh('release', 'view', TAG, '-R', REPO, check=False).returncode == 0
     inputs = list(args.inputs)
+    published = None
     if have_release:  # what players already have stays in
         tmp = Path(tempfile.mkdtemp())
         gh('release', 'download', TAG, '-R', REPO, '-p', 'shader_keys.bin', '-D', str(tmp))
         inputs.insert(0, str(tmp / 'shader_keys.bin'))
-    before = LIST.read_bytes() if LIST.is_file() else b''
+        published = (tmp / 'shader_keys.bin').read_bytes()
     subprocess.run([sys.executable, '-I', str(ROOT / 'scripts' / 'merge_shader_keys.py'), *inputs, '--base', str(LIST)],
                    check=True)
-    if LIST.read_bytes() == before and have_release:
+    # against the published list, not the local one (a dry run has already merged into that)
+    if LIST.read_bytes() == published:
         print('nothing new: the published list is up to date')
         return
     if args.dry_run:
