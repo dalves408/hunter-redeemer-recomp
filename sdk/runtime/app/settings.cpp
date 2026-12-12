@@ -8,6 +8,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <cmath>
 #include <atomic>
 #include <fstream>
 #include <mutex>
@@ -182,6 +183,19 @@ float RenderScale(uint32_t guest_height) {
     // whole multiples of the Xbox picture: 1x is its own 480 lines
     (void)guest_height;
     return float(std::clamp(Get().render_scale, 1u, 5u));
+}
+
+// as the renderer's (DrawFrame): gameplay widened by the picture's factor, the menus by their own to reach the edges
+float CameraWide(int frame_class) {
+    float k = Widescreen() ? 1.0f : WideFactor();
+    if (frame_class == 1) return k;
+    if (frame_class == 2 && k > 1.001f) return std::clamp(4.0f / 3.0f * k / (640.0f / 384.0f), 1.0f, 3.0f);
+    return 1.0f;
+}
+
+int CameraWideClass(float k) {
+    if (std::fabs(k - 1.0f) < 1e-4f) return 0;
+    return std::fabs(k - CameraWide(1)) < 1e-4f ? 1 : 2;
 }
 
 float WideFactor() {

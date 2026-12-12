@@ -163,8 +163,9 @@ void Pack(const input::Pad& p, uint8_t* b) {
     std::memcpy(b + 11, s, 8);
 }
 
+// byte 0: bit 0 connected; on the host's first port (0) bits 1-2 also carry its camera frame class (CameraWideClass)
 void Unpack(const uint8_t* b, input::Pad& p) {
-    p.connected = b[0] != 0;
+    p.connected = (b[0] & 1) != 0;
     std::memcpy(&p.buttons, b + 1, 2);
     std::memcpy(p.analog, b + 3, 8);
     int16_t s[4];
@@ -1151,6 +1152,8 @@ void Pads(uint32_t f, input::Pad out[4]) {
                 input::Pad pad = input::Poll(LocalController(p));
                 pad.connected = true;
                 Pack(pad, g->in[t % kRing][p]);
+                if (p == 0 && g->mode == Mode::Host)
+                    g->in[t % kRing][p][0] |= uint8_t(app::CameraWideClass(app::g_camera_wide_local) << 1);
                 g->tag[t % kRing][p] = t;
             }
     }
@@ -1177,6 +1180,8 @@ void Pads(uint32_t f, input::Pad out[4]) {
                     out[p] = input::Pad{};
                     if (Used() & (1u << p)) Unpack(g->in[f % kRing][p], out[p]);
                 }
+                // the cameras this frame widen by the host's class, on every PC alike
+                app::g_camera_wide_frame = app::CameraWide((g->in[f % kRing][0][0] >> 1) & 3);
                 break;
             }
             g->wait_port = Ctz(miss);

@@ -18,6 +18,7 @@
 
 #include "app/app.h"
 #include "app/det.h"
+#include "app/netplay.h"
 #include "core/diag.h"
 #include "gpu/backend.h"
 #include "gpu/shaders.h"
@@ -709,7 +710,8 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
             while (app::g_frames_drawn.load() < n - 1) std::this_thread::yield();
             k = app::g_wide_drawn[(n - 2) & 7];
         }
-        app::g_camera_wide_frame = k;
+        app::g_camera_wide_local = k;
+        if (!netplay::Active()) app::g_camera_wide_frame = k;  // online the host's, with its input (netplay.cpp)
     }
     if (!kernel::sched::On()) app::Pace();
     // like the XDK, the surfaces stay put and their memory rotates: titles keep back buffer pointers and copy its data

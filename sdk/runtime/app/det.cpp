@@ -177,9 +177,25 @@ void Hash(uint32_t frame) {
         }
     }
     std::fflush(s.hash);
-    // HR_DET_DUMP=<folder>: the writable sections themselves every 600 frames, for tools/det_compare.py --dump
+    // HR_DET_DUMP=<folder>: the writable sections themselves every 600 frames, for tools/det_compare.py --dump.
+    // HR_DET_DUMP_DATA=<n>: only the image's writable sections (1.5 MB), every n frames, to catch a short difference
     static const char* dump = std::getenv("HR_DET_DUMP");
-    if (dump && *dump && frame % 600 == 0) {
+    static const uint32_t data_every = [] {
+        const char* v = std::getenv("HR_DET_DUMP_DATA");
+        return v && *v ? uint32_t(std::strtoul(v, nullptr, 10)) : 0u;
+    }();
+    if (dump && *dump && data_every && frame % data_every == 0) {
+        char path[512];
+        std::snprintf(path, sizeof(path), "%s/data_%06u.bin", dump, frame);
+        if (FILE* f = std::fopen(path, "wb")) {
+            for (auto& r : Writable()) {
+                std::fwrite(&r.va, 4, 1, f);
+                std::fwrite(&r.size, 4, 1, f);
+                std::fwrite(kernel::HostPtr(r.va), r.size, 1, f);
+            }
+            std::fclose(f);
+        }
+    } else if (dump && *dump && frame % 600 == 0) {
         char path[512];
         std::snprintf(path, sizeof(path), "%s/data_%06u.bin", dump, frame);
         if (FILE* f = std::fopen(path, "wb")) {

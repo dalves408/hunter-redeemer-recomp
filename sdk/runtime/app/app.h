@@ -77,6 +77,13 @@ inline std::atomic<float> g_camera_wide{1.0f};
 inline float g_wide_drawn[8] = {1, 1, 1, 1, 1, 1, 1, 1};
 inline std::atomic<uint32_t> g_frames_drawn{0};
 inline std::atomic<float> g_camera_wide_frame{0.0f};  // 0: not deterministic, use g_camera_wide
+// This PC's own value for g_camera_wide_frame. Online it is only the host's to give: what the renderer counts as
+// gameplay or a menu can differ between PCs (a draw skipped while its shader builds), and the cameras it widens are
+// the game's memory, so the host sends its frame class with its input and every PC widens the same (netplay.cpp).
+inline std::atomic<float> g_camera_wide_local{0.0f};
+// the factor for a frame class: 0 none, 1 gameplay, 2 a menu drawn wider; from the picture every PC shares online
+float CameraWide(int frame_class);
+int CameraWideClass(float k);
 // how a movie is framed when widescreen is on, set by the game's hooks as it starts (from its file name), so it is
 // right from the first frame: measured (cut to the picture inside its black borders), whole (4:3 with bars), fill
 // (the middle 16:9 of the frame across the screen) or box (a fixed rectangle of the 640 x 480 frame)

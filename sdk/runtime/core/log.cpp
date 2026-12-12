@@ -35,6 +35,14 @@ void Init(const std::string& dir, const std::string& prefix, bool append) {
     fs::create_directories(dir, ec);
     if (!kVerbose) {
         g_path = (fs::path(dir) / (prefix + ".log")).string();
+        // the last two sessions stay as .bak1 and .bak2 (a relaunch carries on its predecessor's log instead)
+        if (!append) {
+            fs::path b1 = fs::path(dir) / (prefix + ".bak1.log"), b2 = fs::path(dir) / (prefix + ".bak2.log");
+            if (fs::exists(g_path, ec)) {
+                fs::rename(b1, b2, ec);
+                fs::rename(g_path, b1, ec);
+            }
+        }
         g_file = std::fopen(g_path.c_str(), append ? "a" : "w");
         return;
     }
