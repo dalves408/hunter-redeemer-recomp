@@ -17,6 +17,7 @@
 #include <windowsx.h>
 
 #include <algorithm>
+#include <cmath>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -83,6 +84,7 @@ hui::UiSettings Load() {
     s.keyboard = t["keyboard"].value_or(true);
     s.rumble = t["vibration"].value_or(true);
     if (auto share = t["share_shaders"].value<bool>()) s.share = *share ? 1 : 0;
+    s.aim = int(std::lround(std::clamp(t["aim_assist"].value_or(0.7), 0.0, 1.0) * 10));
     return s;
 }
 
@@ -98,6 +100,7 @@ bool Save(const hui::UiSettings& s) {
     t.insert_or_assign("custom_textures", s.textures);
     t.insert_or_assign("keyboard", s.keyboard);
     t.insert_or_assign("vibration", s.rumble);
+    t.insert_or_assign("aim_assist", double(s.aim) / 10);
     if (s.share >= 0) t.insert_or_assign("share_shaders", s.share == 1);
     else t.erase("share_shaders");  // not asked yet: the game asks at its next start
     fs::path tmp = SettingsFile();
@@ -116,7 +119,7 @@ bool Dirty() {
     return a.scale != b.scale || a.fullscreen != b.fullscreen || a.widescreen != b.widescreen || a.vsync != b.vsync ||
            a.fps_cap != b.fps_cap ||
            a.smaa != b.smaa || a.aniso != b.aniso || a.textures != b.textures || a.keyboard != b.keyboard ||
-           a.rumble != b.rumble || a.share != b.share;
+           a.rumble != b.rumble || a.aim != b.aim || a.share != b.share;
 }
 
 const std::vector<int>& Items() { return hui::kPageItems[g_page]; }
@@ -240,7 +243,7 @@ void BuildPanel(hui::Panel& p) {
         slot++;
     }
     if (g_page == kControls) {
-        p.keys_slot = 3;
+        p.keys_slot = int(hui::kPageItems[hui::kControls].size());  // under the settings rows
         p.keys_on = g_set.keyboard;
     }
     for (int b = 0; b < kButtons; b++) {

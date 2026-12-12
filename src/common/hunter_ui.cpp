@@ -24,14 +24,14 @@ namespace hui {
 
 const char* const kPageName[kPages] = {"VIDEO", "CONTROLS"};
 const std::vector<int> kPageItems[kPages] = {{kScale, kMode, kWide, kVsync, kFps, kAa, kAniso, kTextures},
-                                             {kKeyboard, kRumble, kShare}};
+                                             {kKeyboard, kRumble, kAim, kShare}};
 
 namespace {
 
 const char* const kLabels[kItems] = {"Render scale", "Display mode",    "Widescreen",      "VSync",
                                      "Frame rate",   "Anti-aliasing",   "Anisotropic filter",
                                      "Hi-res textures", "Keyboard and mouse", "Vibration",
-                                     "Share new shaders"};
+                                     "Aim assist",      "Share new shaders"};
 const char* const kScaleText[5] = {"1x  (Xbox, 480 lines)", "2x  (960)", "3x  (1440)", "4x  (1920)", "5x  (2400)"};
 const char* const kModeText[2] = {"Windowed", "Fullscreen"};
 const char* const kWideText[2] = {"Off  (4:3)", "On  (fills the screen)"};
@@ -67,6 +67,7 @@ int Count(int item, bool textures_installed) {
     switch (item) {
         case kScale: case kAniso: return 5;
         case kFps: return 4;
+        case kAim: return 11;
         case kTextures: return textures_installed ? 2 : 0;
         case kMode: case kWide: case kVsync: case kAa: case kKeyboard: case kRumble: case kShare: return 2;
     }
@@ -90,6 +91,7 @@ int Index(int item, const UiSettings& s) {
         case kTextures: return s.textures;
         case kKeyboard: return s.keyboard;
         case kRumble: return s.rumble;
+        case kAim: return std::clamp(s.aim, 0, 10);
         case kShare: return s.share == 1;
     }
     return 0;
@@ -106,7 +108,9 @@ std::string Text(int item, const UiSettings& s, bool textures_installed) {
         case kAniso: return kAnisoText[v];
         case kTextures: return textures_installed ? kOffOn[v] : "Not installed";
         case kVsync: case kKeyboard: case kRumble: return kOffOn[v];
-        case kShare: return s.share < 0 ? "Off  (asks at the next start)" : kOffOn[v];
+        case kShare: return kOffOn[v];  // not asked yet shows Off: nothing is shared until a yes
+        case kAim: return v == 0 ? "Off  (shots go where you aim)" : v == 10 ? "100%  (the original game)"
+                                                                           : std::to_string(v * 10) + "%";
     }
     return "";
 }
@@ -123,13 +127,15 @@ void Set(int item, UiSettings& s, int v) {
         case kTextures: s.textures = v; break;
         case kKeyboard: s.keyboard = v; break;
         case kRumble: s.rumble = v; break;
+        case kAim: s.aim = v; break;
         case kShare: s.share = v; break;
     }
 }
 
 void Step(int item, UiSettings& s, int dir, bool textures_installed) {
     int n = Count(item, textures_installed);
-    if (n) Set(item, s, (Index(item, s) + dir + n) % n);
+    if (item == kAim) Set(item, s, std::clamp(Index(item, s) + dir, 0, n - 1));  // a slider: stops at Off and 100%
+    else if (n) Set(item, s, (Index(item, s) + dir + n) % n);
 }
 
 // --- drawing --------------------------------------------------------------------------------------------------------
@@ -869,11 +875,15 @@ void DrawPanel(Surface& s, Panel& p, int x, int y, int u) {
         RECT cr{bx, y0, br, y0 + p.slots * u - u / 6};
         DrawChatCard(s, *p.chat, cr);
     }
-    HFONT fr = Body(u * 54 / 100);
-    HFONT fv = BodyBold(u * 54 / 100);
+    // over the key list (the CONTROLS tab) the settings rows are smaller, to leave the list room
+    const int cu = u * 68 / 100;
+    auto compact = [&](const Row& row) { return p.keys_slot >= 0 && row.slot < p.keys_slot; };
+    HFONT fr = Body(u * 54 / 100), fr_s = Body(u * 42 / 100);
+    HFONT fv = BodyBold(u * 54 / 100), fv_s = BodyBold(u * 42 / 100);
     for (Row& row : p.rows) {
-        int ry = y0 + row.slot * u;
-        RECT r{bx, ry, br, ry + u * 84 / 100};
+        bool sm = compact(row);
+        int ry = sm ? y0 + row.slot * cu : y0 + row.slot * u;
+        RECT r{bx, ry, br, ry + (sm ? cu * 86 / 100 : u * 84 / 100)};
         row.rect = r;
         row.prev = row.next = {};
         if (row.selected) {
@@ -886,45 +896,47 @@ void DrawPanel(Surface& s, Panel& p, int x, int y, int u) {
         COLORREF lc = row.disabled ? kTextDis : row.selected ? kTextHi : kText;
         RECT lr = r;
         lr.left += u * 4 / 10;
-        Text(s, lr, row.label, fr, lc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        Text(s, lr, row.label, sm ? fr_s : fr, lc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         RECT vr = r;
         vr.right -= u * 35 / 100;
         if (row.arrows) {
             // > at the right edge, the value, < before it
-            HFONT fa = Title(u * 50 / 100);
+            HFONT fa = Title(sm ? u * 40 / 100 : u * 50 / 100);
             COLORREF ac = row.selected ? RGB(255, 214, 170) : kSteelDim;
-            int aw = u * 45 / 100;
+            int aw = sm ? u * 36 / 100 : u * 45 / 100;
             row.next = {vr.right - aw, r.top, vr.right, r.bottom};
             Text(s, row.next, ">", fa, ac, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             RECT tv = vr;
             tv.right -= aw + u / 6;
-            HGDIOBJ old = SelectObject(s.dc, fv);
+            HGDIOBJ old = SelectObject(s.dc, sm ? fv_s : fv);
             SIZE ext{};
             GetTextExtentPoint32A(s.dc, row.value.c_str(), int(row.value.size()), &ext);
             SelectObject(s.dc, old);
-            Text(s, tv, row.value, fv, row.disabled ? kTextDis : row.selected ? kTextHi : RGB(236, 240, 248),
+            Text(s, tv, row.value, sm ? fv_s : fv, row.disabled ? kTextDis : row.selected ? kTextHi : RGB(236, 240, 248),
                  DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
             row.prev = {tv.right - ext.cx - u / 6 - aw, r.top, tv.right - ext.cx - u / 6, r.bottom};
             Text(s, row.prev, "<", fa, ac, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             DeleteObject(fa);
         } else if (!row.value.empty()) {
-            Text(s, vr, row.value, fv, row.disabled ? kTextDis : row.selected ? RGB(255, 214, 170) : kSteel,
+            Text(s, vr, row.value, sm ? fv_s : fv, row.disabled ? kTextDis : row.selected ? RGB(255, 214, 170) : kSteel,
                  DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         }
     }
     DeleteObject(fv);
+    DeleteObject(fv_s);
+    DeleteObject(fr_s);
 
     // the key list
     if (p.keys_slot >= 0) {
-        int ky = y0 + p.keys_slot * u + u / 8;
+        int ky = y0 + p.keys_slot * cu + u / 8;
         HFONT fk = Title(u * 44 / 100);
         Text(s, {bx + u * 4 / 10, ky, br, ky + u * 6 / 10}, "KEYBOARD AND MOUSE  -  CONTROLLER 1", fk,
              p.keys_on ? kSteel : kTextDis, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         DeleteObject(fk);
-        HFONT fn = Body(u * 46 / 100);
-        HFONT fk2 = BodyBold(u * 46 / 100);
         int half = (kKeyCount + 1) / 2, colw = l.body_w / 2;
-        int lh = std::min(u * 64 / 100, ((8 - p.keys_slot) * u - u / 8 - u * 7 / 10) / half);  // above slot 8
+        int lh = std::min(u * 64 / 100, (8 * u - p.keys_slot * cu - u / 8 - u * 7 / 10) / half);  // above slot 8
+        HFONT fn = Body(std::min(u * 46 / 100, lh * 92 / 100));  // smaller when the lines are
+        HFONT fk2 = BodyBold(std::min(u * 46 / 100, lh * 92 / 100));
         for (int k = 0; k < kKeyCount; k++) {
             int col = k / half, line = k % half;
             int kx = bx + col * colw, yy = ky + u * 7 / 10 + line * lh;

@@ -33,9 +33,10 @@ struct UiSettings {
     bool keyboard = true;
     bool rumble = true;      // vibration
     int share = -1;          // share_shaders: -1 not asked yet (the game asks at its next start), 0 off, 1 on
+    int aim = 7;             // aim_assist in tenths of the game's own: 0 off to 10 the original game's
 };
 
-enum Item { kScale, kMode, kWide, kVsync, kFps, kAa, kAniso, kTextures, kKeyboard, kRumble, kShare, kItems };
+enum Item { kScale, kMode, kWide, kVsync, kFps, kAa, kAniso, kTextures, kKeyboard, kRumble, kAim, kShare, kItems };
 enum Page { kVideo, kControls, kPages };
 extern const char* const kPageName[kPages];
 extern const std::vector<int> kPageItems[kPages];
@@ -45,7 +46,7 @@ int Count(int item, bool textures_installed);  // 0: nothing to choose (hi-res t
 int Index(int item, const UiSettings& s);
 std::string Text(int item, const UiSettings& s, bool textures_installed);
 void Set(int item, UiSettings& s, int index);
-void Step(int item, UiSettings& s, int dir, bool textures_installed);  // wraps around
+void Step(int item, UiSettings& s, int dir, bool textures_installed);  // wraps around, but Aim assist stops at its ends
 
 // the keyboard as controller 1 (core/input.cpp KeyboardPad): the Xbox control, then its keys
 struct KeyRow {

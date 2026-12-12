@@ -65,6 +65,10 @@ bool ShouldAsk();
 void Start();
 }  // namespace shareshaders
 
+namespace hunter {
+extern float g_aim_assist;  // src/common/game_info.cpp
+}  // namespace hunter
+
 namespace overlay {
 
 namespace {
@@ -155,6 +159,7 @@ hui::UiSettings Ui() {
     u.keyboard = s.keyboard;
     u.rumble = s.rumble;
     u.share = s.share_shaders;
+    u.aim = int(std::lround(hunter::g_aim_assist * 10));
     return u;
 }
 
@@ -186,6 +191,10 @@ void Step(int item, int dir) {
             s.rumble = u.rumble;
             if (!u.rumble)
                 for (int p = 0; p < 4; p++) input::Rumble(p, 0, 0);
+            break;
+        case hui::kAim:
+            hunter::g_aim_assist = float(u.aim) / 10;
+            LOGR("overlay: aim assist %d%%", u.aim * 10);
             break;
         case hui::kShare:
             s.share_shaders = u.share;
@@ -1184,7 +1193,7 @@ void DrawSettings() {
         p.hint = OnlineHint();
         p.hint_alert = g_edit || !g_online_note.empty() || g_fw == kFwBlocked;
     } else if (g_page == kControls) {
-        p.keys_slot = 3;
+        p.keys_slot = int(hui::kPageItems[hui::kControls].size());  // under the settings rows
         p.keys_on = u.keyboard;
         p.hint = "Gamepads work as they are plugged in; Back + Start opens this menu. Tab or the triggers switch tabs. "
                  "F1, Esc or B closes.";
