@@ -1,5 +1,8 @@
 # Making a costume pack
 
+For the full walkthrough (requirements, texture and model rules, hi-res textures, sharing, troubleshooting, and a
+checklist for AI models), see [`COSTUME_GUIDE.md`](COSTUME_GUIDE.md).
+
 The recomp loads the game's own Xbox Live costume packs (the two official "Costume Set" packs), and new ones built with
 `tools/hr_dlc.py` load the same way. They appear at character select next to the official costumes (Up/Down on a hunter
 cycles them) and play in the game like any other costume.
@@ -9,8 +12,8 @@ Set #1 costume beside it keeps its own textures (texture names are per costume f
 
 ## Steps
 
-1. Get a costume to start from: extract an official pack (if you have one) or build from the base game's hunter
-   folder.
+1. Get a costume to start from: extract an official pack (`new-costume` needs an official costume's portrait and
+   character select files, which the base game's hunter folders don't have).
    ```
    python -I tools/hr_dlc.py extract "<...>\hdd\E\TDATA\5655002d\$c\5655002d00000001" work1
    ```
