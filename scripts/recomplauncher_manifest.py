@@ -9,7 +9,7 @@ hunter_import.exe, the icon and recomplauncher.json. See https://recomplauncher.
 https://recomplauncher.com/schema/recomplauncher.json (inputs, not the deprecated top-level game).
 
 Start:    HunterRedeemer.exe (one executable: the recompiled code and the C runtime are linked in).
-Input:    the player's Xbox disc image or extracted folder (default.xbe check).
+Input:    the player's Xbox disc image or extracted folder (default.xbe check; the Redump USA dump for the verified badge).
 Prepare:  hunter_import --prepare copies and verifies the game files into {install}/assets, where the game reads them.
 Settings: settings.toml beside the game (TOML, top-level keys; string values keep their quotes).
 Saves:    the Xbox hard disk beside the game, hdd/E/UDATA/5655002d. Logs: logs/ beside the game.
@@ -79,6 +79,9 @@ def manifest():
                       '(the one that holds default.xbe).'),
             'formats': [{'type': 'file', 'extensions': ['iso', 'xiso']}, {'type': 'folder'}],
             'check': {'file': 'default.xbe', 'xdvdfs': 'default.xbe'},
+            # the Redump dump of the USA disc (redump.org/disc/13562, serial VU-045), for the launcher's verified
+            # badge; check.ids reads only Xbox 360 discs, so this is the original Xbox's way to count as verified
+            'dumps': [{'name': 'Hunter: The Reckoning: Redeemer (USA)', 'size': 7825162240, 'crc32': 'df0f5154'}],
         }],
         'start': {'program': [PROGRAM]},
         'prepare': {
