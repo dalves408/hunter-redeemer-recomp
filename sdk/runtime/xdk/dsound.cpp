@@ -6,10 +6,12 @@
 #include <condition_variable>
 #include <deque>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <optional>
 #include <vector>
 
+#include "app/app.h"
 #include "audio/audio.h"
 #include "xbe/xbe.h"
 #include "xdk/hle.h"
@@ -236,6 +238,12 @@ struct Voice {
     uint32_t notify_at = 0;
     bool is3d = false;
     uint32_t mode = 0;  // DS3DMODE: 1 head relative, 2 disabled
+    // submixes: a DSBCAPS_MIXIN buffer has no data of its own; the voices sent to it (SetOutputBuffer) are summed
+    // into its input each block, which it then plays as any voice does, with its own volume, 3D place and mix bins
+    bool mixin = false;
+    uint32_t output = 0;      // the submix this voice plays into, 0 for its own mix bins
+    std::vector<float> in;    // a submix's input this block, frames of its channels at the output rate
+    float sent = -1;          // the level a voice last sent into its submix, the next block ramps from it
     float p[3] = {}, min_dist = 1, max_dist = 1e9f;
     Gains gain = {};  // the last block's gains, the next block ramps from them
     bool has_gain = false;
@@ -647,6 +655,35 @@ std::optional<Cursor> BufferFrame(Voice& v) {
     return at;
 }
 
+Voice* Find(uint32_t obj);
+
+// adds a voice that plays into a submix to the submix's input, at its volume (and headroom) ramped across the block:
+// its own mix bins and 3D place are not used, the submix's are
+void SendVoice(Voice& v, Voice& to, uint32_t frames) {
+    uint32_t channels = std::min<uint32_t>(v.channels, kMaxChannels);
+    uint32_t out = std::max<uint32_t>(to.channels, 1);
+    float target = v.volume * v.headroom;
+    float level = v.sent < 0 ? target : v.sent;
+    float step = (target - level) / float(frames);
+    double rate = double(v.freq ? v.freq : v.rate) / audio::kRate;
+    v.block[v.last ^ 1] = -1;
+    for (uint32_t i = 0; i < frames; i++) {
+        std::optional<Cursor> cursor = v.stream ? StreamFrame(v) : BufferFrame(v);
+        if (!cursor) break;
+        float t = float(v.pos - cursor->f);
+        level += step;
+        float* frame = to.in.data() + size_t(i) * out;
+        for (uint32_t c = 0; c < channels; c++) {
+            float x = Sample(v, cursor->data, cursor->f, int(c));
+            x += (Sample(v, cursor->next_data, cursor->next_f, int(c)) - x) * t;
+            if (out == 1) frame[0] += x * level / float(channels);  // a mono submix takes the channels' mean
+            else frame[c % out] += x * level;
+        }
+        v.pos += rate;
+    }
+    v.sent = target;
+}
+
 // adds the voice to the bins, frames of kBins interleaved, its levels ramped across the block
 void MixVoice(Voice& v, float* bins, uint32_t frames) {
     Place at = Locate(v);
@@ -668,14 +705,18 @@ void MixVoice(Voice& v, float* bins, uint32_t frames) {
     double rate = double(v.freq ? v.freq : v.rate) / audio::kRate;
     v.block[v.last ^ 1] = -1;  // the title may have rewritten that block's memory since the last mix
     for (uint32_t i = 0; i < frames; i++) {
-        std::optional<Cursor> cursor = v.stream ? StreamFrame(v) : BufferFrame(v);
-        if (!cursor) break;
-        float t = float(v.pos - cursor->f);
         float row[kRows] = {};
-        for (uint32_t c = 0; c < channels; c++) {
-            if (!(read >> c & 1)) continue;
-            float x = Sample(v, cursor->data, cursor->f, int(c));
-            row[c] = x + (Sample(v, cursor->next_data, cursor->next_f, int(c)) - x) * t;
+        if (v.mixin) {  // a submix plays its input, already at the output rate
+            for (uint32_t c = 0; c < channels; c++) row[c] = v.in[size_t(i) * v.channels + c];
+        } else {
+            std::optional<Cursor> cursor = v.stream ? StreamFrame(v) : BufferFrame(v);
+            if (!cursor) break;
+            float t = float(v.pos - cursor->f);
+            for (uint32_t c = 0; c < channels; c++) {
+                if (!(read >> c & 1)) continue;
+                float x = Sample(v, cursor->data, cursor->f, int(c));
+                row[c] = x + (Sample(v, cursor->next_data, cursor->next_f, int(c)) - x) * t;
+            }
         }
         if (ears) {
             v.itd += itd_step;
@@ -739,11 +780,23 @@ void Render(float* out, uint32_t frames) {
     bins.assign(size_t(frames) * kBins, 0.0f);
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     for (auto& [obj, v] : g_voices) {
-        if (v.paused || v.sync || (!v.stream && !v.playing)) continue;
-        MixVoice(v, bins.data(), frames);
+        if (v.mixin) v.in.assign(size_t(frames) * v.channels, 0.0f);
+    }
+    for (auto& [obj, v] : g_voices) {
+        if (v.mixin || v.paused || v.sync || (!v.stream && !v.playing)) continue;
+        Voice* to = v.output ? Find(v.output) : nullptr;
+        if (to && to->mixin) {
+            SendVoice(v, *to, frames);
+        } else {
+            v.sent = -1;
+            MixVoice(v, bins.data(), frames);
+        }
         if (v.stream) continue;
         if (v.playing) PassNotifications(v, NotifyBytes(v));
         else StopNotifications(v, true);  // played to the end of its region
+    }
+    for (auto& [obj, v] : g_voices) {  // the submixes, after every voice sent to them
+        if (v.mixin && !v.paused) MixVoice(v, bins.data(), frames);
     }
     if (dsp::Loaded()) dsp::Run(bins.data(), frames);
     for (uint32_t i = 0; i < frames; i++) {
@@ -824,10 +877,11 @@ void Start() {
 }
 
 // WAVEFORMATEX
-// XBE_AUDIO_LOG set: voices logged as they play (LogPlay) at the level release builds keep
+// XBE_AUDIO_LOG set, or audio_log in the settings: voices logged as they play (LogPlay) at the level release builds
+// keep
 bool AudioLog() {
-    static const bool on = std::getenv("XBE_AUDIO_LOG") != nullptr;
-    return on;
+    static const bool env = std::getenv("XBE_AUDIO_LOG") != nullptr;
+    return env || app::Get().audio_log;
 }
 
 void ReadFormat(Voice& v, uint32_t wfx) {
@@ -877,6 +931,7 @@ uint32_t NewBuffer(uint32_t desc, uint32_t out) {
     ReadFormat(v, R32(desc + 12));
     SetBins(v, R32(desc + 16));
     v.is3d = flags & 0x10;  // DSBCAPS_CTRL3D
+    v.mixin = flags & 0x2000;  // DSBCAPS_MIXIN
     v.headroom = DefaultHeadroom(flags);
     if (bytes) {
         v.data = v.owned = mem::AllocContiguous(bytes, 0, 0xFFFFFFFF, 4);
@@ -1136,12 +1191,13 @@ HLE_STDCALL(IDirectSound_CreateSoundBuffer, 4) { return NewBuffer(a[1], a[2]); }
 void LogPlay(const char* what, const Voice& v) {
     if (!AudioLog()) return;
     static std::map<uint32_t, int> seen;
-    if (seen[v.obj]++ >= 3) return;
+    bool always = v.looping || std::strncmp(what, "stream", 6) == 0;  // loops and streams: every start
+    if (seen[v.obj]++ >= 3 && !always) return;
     float d[3] = {v.p[0] - g_listener[0], v.p[1] - g_listener[1], v.p[2] - g_listener[2]};
     float dist = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-    LOGR("audio: %s %08X tag %X %uch %uHz %ubit %u bytes, 3d %d mode %u dist %.1f (min %.1f max %.1f att %.3f) "
+    LOGR("audio: %s%s %08X tag %X %uch %uHz %ubit %u bytes, 3d %d mode %u dist %.1f (min %.1f max %.1f att %.3f) "
          "vol %.3f headroom %.3f freq %u bins %u [%u %u %u %u]",
-         what, v.obj, v.tag, v.channels, v.rate, v.bits, v.bytes, v.is3d, v.mode, dist, v.min_dist, v.max_dist,
+         what, v.looping ? " (loop)" : "", v.obj, v.tag, v.channels, v.rate, v.bits, v.bytes, v.is3d, v.mode, dist, v.min_dist, v.max_dist,
          v.is3d && v.mode != 2 ? Attenuation(v, v.mode == 1 ? std::sqrt(Dot(v.p, v.p)) : dist) : 1.0f, v.volume,
          v.headroom, v.freq, v.nbins, v.bin[0], v.bin[1], v.bin[2], v.bin[3]);
 }
@@ -1192,12 +1248,14 @@ BUFFER(Play, 4) {
     return 0;
 }
 BUFFER(Stop, 1) {
+    if (v.playing && v.looping && AudioLog()) LOGR("audio: loop stop %08X", v.obj);
     if (v.playing) StopNotifications(v, false);
     v.playing = false;
     return 0;
 }
 // (this, time low, time high, flags): stops now, the release envelope is not reproduced
 BUFFER(StopEx, 4) {
+    if (v.playing && v.looping && AudioLog()) LOGR("audio: loop stop %08X", v.obj);
     if (v.playing) StopNotifications(v, false);
     v.playing = false;
     return 0;
@@ -1329,7 +1387,12 @@ BUFFER(SetRolloffCurve, 4) {
     for (uint32_t i = 0; a[1] && i < std::min<uint32_t>(a[2], 64); i++) v.curve.push_back(F32(R32(a[1] + i * 4)));
     return 0;
 }
-BUFFER(SetOutputBuffer, 2) { return 0; }  // the voice keeps its own mix bins
+// (this, submix or null): the voice plays into the submix in place of its own mix bins
+BUFFER(SetOutputBuffer, 2) {
+    v.output = a[1];
+    v.sent = -1;
+    return 0;
+}
 BUFFER(SetFormat, 2) {
     ReadFormat(v, a[1]);
     v.freq = 0;
@@ -1446,6 +1509,7 @@ STREAM(Discontinuity, 1) {
     return 0;
 }
 STREAM(Flush, 1) {
+    if (v.active && AudioLog()) LOGR("audio: stream flush %08X (%zu packets)", v.obj, v.packets.size());
     FlushStream(v);
     return 0;
 }
@@ -1499,7 +1563,11 @@ STREAM(SetMixBinVolumes, 2) {
     SetBinVolumes(v, a[1]);
     return 0;
 }
-STREAM(SetOutputBuffer, 2) { return 0; }  // the voice keeps its own mix bins, as a buffer's does
+STREAM(SetOutputBuffer, 2) {
+    v.output = a[1];
+    v.sent = -1;
+    return 0;
+}
 STREAM(SetMixBins, 2) {
     SetBins(v, a[1]);
     return 0;

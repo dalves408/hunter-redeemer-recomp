@@ -40,6 +40,7 @@ struct Settings {
     uint32_t online_port = 47620;
     // send the new shaders this PC builds to the project (src/common/shader_share.cpp): -1 not asked yet, 0 no, 1 yes
     int share_shaders = -1;
+    bool audio_log = false;  // testing: voices logged as they play, as XBE_AUDIO_LOG does; kept only while on
 };
 
 Settings& Get();

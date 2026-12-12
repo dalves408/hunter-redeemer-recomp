@@ -66,6 +66,7 @@ void Load() {
     s.online_address = t["online_address"].value_or(s.online_address);
     s.online_port = std::clamp(t["online_port"].value_or(s.online_port), 1u, 65534u);
     if (auto share = t["share_shaders"].value<bool>()) s.share_shaders = *share ? 1 : 0;
+    s.audio_log = t["audio_log"].value_or(false);
     for (const Option& o : kGame.options) {
         if (o.flag) *o.flag = t[o.key].value_or(*o.flag);
         else *o.value = t[o.key].value_or(*o.value);
@@ -98,6 +99,7 @@ toml::table Table() {
                   {"online_address", s.online_address},
                   {"online_port", int64_t(s.online_port)}};
     if (s.share_shaders >= 0) t.insert("share_shaders", s.share_shaders == 1);  // absent: not asked yet
+    if (s.audio_log) t.insert("audio_log", true);
     for (const Option& o : kGame.options) {
         if (o.flag) t.insert(o.key, *o.flag);
         else t.insert(o.key, int64_t(*o.value));
