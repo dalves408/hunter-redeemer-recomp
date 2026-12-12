@@ -306,6 +306,7 @@ void GotInput(int pi, const uint8_t* b, int n) {
     uint32_t latest = Get32(b + 12), ack = Get32(b + 16), hf = Get32(b + 20);
     uint64_t h = Get64(b + 24);
     int nb = b[32], off = 33;
+    bool fresh = false;
     {
         std::lock_guard<std::mutex> l(g->m);
         for (int k = 0; k < nb; k++) {
@@ -319,6 +320,7 @@ void GotInput(int pi, const uint8_t* b, int n) {
                     if (f + kRing / 2 > g->frame && g->tag[f % kRing][p] != f) {
                         std::memcpy(g->in[f % kRing][p], b + off + (f - first) * kPad, kPad);
                         g->tag[f % kRing][p] = f;
+                        fresh = true;
                     }
             off += int(cnt) * kPad;
         }
@@ -332,6 +334,11 @@ void GotInput(int pi, const uint8_t* b, int n) {
         }
     }
     g->wake.notify_all();
+    // The host passes a guest's new input straight on to the other guests. Left to the host's next frame (or its
+    // 16 ms resend), it reached them up to a frame late, and with 3 or 4 PCs everyone kept waiting on everyone.
+    if (fresh && g->mode == Mode::Host)
+        for (int i = 0; i < g->npr; i++)
+            if (i != pi) SendInputTo(i);
 }
 
 // frames 1..D: everyone in the game, nothing pressed
@@ -1189,8 +1196,11 @@ void Pads(uint32_t f, input::Pad out[4]) {
     g->wait_since = 0;
     uint32_t waited = Ms() - t0;
     if (said) LOGR("netplay: going again at frame %u after %u ms", f, waited);
-    // the time spent waiting is not time the game should make up
-    if (waited) kernel::sched::Hold(uint64_t(waited) * 1000000);
+    // A short wait is made up: the game runs its next frames back to back until it is on time again. Held instead,
+    // every wait was lost for good, and with 3 or 4 PCs someone waits a little nearly every frame, so they all
+    // slowed each other down (intros at half speed, the sound breaking up). A long stall (a player dropping, a
+    // save transfer) is still not made up, past its first 100 ms, so the game does not race afterwards.
+    if (waited > 100) kernel::sched::Hold(uint64_t(waited - 100) * 1000000);
     // the slowest of the others sets the pace: further ahead than the one-way trip explains, give it a millisecond
     if (!g->gone) {
         int k = -1;

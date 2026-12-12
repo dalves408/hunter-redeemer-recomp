@@ -98,6 +98,12 @@ HLE_STDCALL(XInputClose, 1) {
 }
 
 HLE_STDCALL(XInputGetState, 2) {
+    // The title polls its controllers in a loop that never waits. With all threads taking turns on one core (online
+    // and in deterministic runs) that loop held its turn for long stretches, and the more controllers in, the longer:
+    // with 4 a slow PC fell to ~2/3 speed (the movies too, the sound breaking up). Each read now takes a microsecond
+    // of virtual time, as a clock read does, so the loop hands over its turn like any spin on the clock. The same
+    // reads happen on every PC, so online play stays in step.
+    if (kernel::sched::On()) kernel::sched::ReadClock();
     uint32_t port;
     {
         std::lock_guard<std::mutex> lock(g_ports_lock);
