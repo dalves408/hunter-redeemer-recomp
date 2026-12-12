@@ -1502,15 +1502,20 @@ static void DrawInline(uint32_t prim, const std::vector<uint32_t>& vertices) {
 }
 
 // a primitive drawn from the bound vertex streams: by index elements, as DrawIndexedVertices does, or as runs of
-// vertices, as DrawVertices does
+// vertices, as DrawVertices does. The elements count from the start of the streams: the base vertex SetIndices left
+// for the title's last indexed draw is not theirs (kept, it drew the crossbow from wherever the last model's
+// vertices began, a heap of spikes that came and went with what else was on screen)
 static void DrawArrays(uint32_t prim, const std::vector<uint16_t>& indices,
                        const std::vector<std::pair<uint32_t, uint32_t>>& runs) {
     if (indices.empty() && runs.empty()) return;
     SyncDeferred();
     if (!g_backend) return;
+    uint32_t base_vertex = g_state.base_vertex;
+    g_state.base_vertex = 0;
     if (!indices.empty())
         g_backend->Draw(g_state, prim, 0, uint32_t(indices.size()), reinterpret_cast<const uint8_t*>(indices.data()));
     for (auto [start, count] : runs) g_backend->Draw(g_state, prim, start, count, nullptr);
+    g_state.base_vertex = base_vertex;
 }
 
 static void RunCommands(uint32_t begin, uint32_t end) {

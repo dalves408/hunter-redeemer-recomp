@@ -329,9 +329,167 @@ X86_FUNC(sub_0014E7B0) {
 // Otherwise it took the pose of the weapon model's "muzzleR" node, which the animations hold to eight directions, so
 // shots fired running or with the mouse went out eight ways. For the player that check now says yes, so every shot
 // goes where the hunter faces.
+// --- crossbow bolts: start where they are launched, gone when they expire -------------------------------------------
+//
+// The Judge's crossbow fires from two pooled shots (vtable 0x2B7B58) in turn. A shot flies from its start (+0xCC,
+// mirrored at +0x2A0 and +0x3FC) with its drawn place at +0x3F0, for as long as +0x150 counts up to 1 (a second).
+// At 1 the shot is not put away: its place goes back to the start and it flies the same path again, drawn, until it
+// is fired anew. Standing still that path starts in the hunter's hands, but running it starts where he fired a
+// second ago, so a bolt came up from behind him, through him. 0x7BB00 also writes a new start to +0x2F0 only, so
+// on its first frame a reused shot was drawn from the last start. A launch now copies the new start over, and a
+// spent bolt's start and place go far under the floor until it is fired again.
+namespace {
+constexpr float kSpentZ = -1000.0f;
+uint32_t g_bolts[8] = {};  // pooled shots seen launched with a trail (+0x3F0 back to +0x3FC)
+bool IsBolt(uint8_t* base, uint32_t p) { return p >= 0x10000 && p < 0x4000000 && X86_MEM32(p) == 0x2B7B58u; }
+void ShotStart(uint8_t* base, uint32_t p) {
+    if (!IsBolt(base, p)) return;
+    uint32_t at[3] = {X86_MEM32(p + 0x2F0), X86_MEM32(p + 0x2F4), X86_MEM32(p + 0x2F8)};
+    if (!at[0] && !at[1] && !at[2]) return;
+    bool trail = X86_MEM32(p + 0x3FC) == X86_MEM32(p + 0xCC) && X86_MEM32(p + 0x400) == X86_MEM32(p + 0xD0) &&
+                 (X86_MEM32(p + 0x404) == X86_MEM32(p + 0xD4) || X86_MEMF32(p + 0x404) == kSpentZ);
+    for (int i = 0; i < 3; i++) {
+        X86_MEM32(p + 0xCC + 4 * i) = at[i];
+        X86_MEM32(p + 0x2A0 + 4 * i) = at[i];
+        if (trail) X86_MEM32(p + 0x3F0 + 4 * i) = X86_MEM32(p + 0x3FC + 4 * i) = at[i];
+    }
+    if (!trail) return;
+    for (uint32_t& b : g_bolts) if (b == p) return;
+    for (uint32_t& b : g_bolts) if (!b) { b = p; return; }
+}
+// each frame (0x23D10, for the player): a bolt near the end of its second has its start put under the floor, so the
+// replay starts there; once spent its place goes there too
+void SpentBolts(uint8_t* base) {
+    for (uint32_t& p : g_bolts) {
+        if (!p) continue;
+        if (!IsBolt(base, p)) { p = 0; continue; }
+        float life = X86_MEMF32(p + 0x150);
+        if (life < 0.9f) continue;
+        X86_MEMF32(p + 0xD4) = X86_MEMF32(p + 0x2A8) = X86_MEMF32(p + 0x404) = kSpentZ;
+        if (life >= 1.0f) X86_MEMF32(p + 0x3F8) = kSpentZ;
+    }
+}
+}  // namespace
+
+X86_EXTERN_FUNC(__imp__sub_0007BB00);
+X86_FUNC(sub_0007BB00) {
+    uint32_t p = ctx.ecx;
+    __imp__sub_0007BB00(ctx, base);
+    ShotStart(base, p);
+}
+
 X86_EXTERN_FUNC(__imp__sub_00023D10);
 X86_FUNC(sub_00023D10) {
     uint32_t ret = X86_MEM32(ctx.esp), self = ctx.ecx;
     __imp__sub_00023D10(ctx, base);
     if (ret == 0x88470u && self >= 0x10000 && self < 0x4000000 && X86_MEM32(self) == 0x2BB4ECu) ctx.eax = 1;
+    SpentBolts(base);
+}
+
+// --- aim assist (settings: aim_assist, a share of the game's own) ------------------------------------------------------
+//
+// Each frame a hunter's aim (0xAF17C, 0xAC91D) points +0xBB0 along the aim and calls 0xA8D50, which picks an enemy
+// inside a cone around it into +0x108C; the shot direction then turns onto that enemy (0xA8F40), so the bullets go there
+// rather than where the stick or mouse points. The cone is built by 0x19B30 (this, position, direction, range, its two
+// half widths as slopes, 0): the weapon's +0x708/+0x70C times the difficulty's +0x14, 0.5 each way (about 27 degrees)
+// for the Avenger weapons. With aim_assist below 1 the two slopes are scaled by it while 0xA8D50 builds the cone; at 0
+// the pick is also cleared, and 0xA8F40 takes the aim itself, as it does when no enemy is in the cone.
+namespace hunter {
+extern float g_aim_assist;  // src/common/game_info.cpp
+}
+namespace {
+bool g_aa_cone = false;  // in 0xA8D50 for a hunter, aim assist narrowed
+}
+
+X86_EXTERN_FUNC(__imp__sub_00019B30);
+X86_FUNC(sub_00019B30) {
+    if (g_aa_cone) {
+        g_aa_cone = false;  // the aim's own cone only, the first built in the call
+        X86_MEMF32(ctx.esp + 0x10) *= hunter::g_aim_assist;
+        X86_MEMF32(ctx.esp + 0x14) *= hunter::g_aim_assist;
+    }
+    __imp__sub_00019B30(ctx, base);
+}
+
+X86_EXTERN_FUNC(__imp__sub_000A8D50);
+X86_FUNC(sub_000A8D50) {
+    uint32_t self = ctx.ecx;
+    bool hunter = self >= 0x10000 && self < 0x4000000 && X86_MEM32(self) == 0x2BB4ECu;
+    g_aa_cone = hunter && hunter::g_aim_assist < 1;
+    __imp__sub_000A8D50(ctx, base);
+    g_aa_cone = false;
+    if (hunter && hunter::g_aim_assist <= 0) X86_MEM32(self + 0x108C) = 0;
+}
+
+// A pick is kept between picks (0xAF173 calls 0xA8D50 only now and then), so a narrowed cone alone still leaves the
+// shots on an enemy well away from the aim. Before 0xA8F40 turns the shot onto the pick, a pick further than the
+// narrowed cone's half width from the aim, across the ground, is dropped: the aim is +0xB98 reversed (x, y across the
+// ground, which +0xBB0 takes times -1 each frame before 0xA8D50), the places the cached ones 0x278A0 gives (+0xFF8, while +0xFF4).
+X86_EXTERN_FUNC(__imp__sub_000A8F40);
+X86_FUNC(sub_000A8F40) {
+    uint32_t self = ctx.ecx;
+    float assist = hunter::g_aim_assist;
+    if (assist < 1 && self >= 0x10000 && self < 0x4000000 && X86_MEM32(self) == 0x2BB4ECu) {
+        uint32_t target = X86_MEM32(self + 0x108C);
+        if (target >= 0x10000 && target < 0x4000000 && X86_MEM32(self + 0xFF4) && X86_MEM32(target + 0xFF4)) {
+            float ax = -X86_MEMF32(self + 0xB98), ay = -X86_MEMF32(self + 0xB9C);  // +0xBB0 takes it times -1 (0xAF13D)
+            float tx = X86_MEMF32(target + 0xFF8) - X86_MEMF32(self + 0xFF8);
+            float ty = X86_MEMF32(target + 0xFFC) - X86_MEMF32(self + 0xFFC);
+            float al = std::sqrt(ax * ax + ay * ay), tl = std::sqrt(tx * tx + ty * ty);
+            float limit = std::atan(0.5f * assist);  // the game's half width, a slope of 0.5 (about 27 degrees)
+            if (al > 1e-4f && tl > 1e-4f && (ax * tx + ay * ty) / (al * tl) < std::cos(limit))
+                X86_MEM32(self + 0x108C) = 0;
+        }
+    }
+    __imp__sub_000A8F40(ctx, base);
+}
+
+// --- one hit kills (settings: one_hit_kills, for testing) -------------------------------------------------------------
+//
+// A character's health is set as it appears (0x6AE60, the character its second argument): its base health times the
+// difficulty table's MonsterHealthMult at 0x6AECF, the first float of the current difficulty's entry (table [0x312440],
+// 36 bytes a difficulty, the floats from +4; the current difficulty from 0x4BA30, which every reader of the table asks
+// first). With the switch on, for a character hostile to the hunters only, that multiplier reads as a thousandth during
+// the call and is put back after it, so any hit kills monsters while allies (Lucien, the Genefex guards) keep theirs.
+// Hostile: the hunters' category, 0, is in the character's enemy list (its definition [+0x1A8]: the list at +0x844,
+// items then count, the one 0x241F0 and auto-aim's 0x434D0 use; its own category at +0x3DC is 0 hunters, 1 monsters,
+// 2 allies).
+namespace hunter {
+extern bool g_one_hit_kills;  // src/common/game_info.cpp
+}
+namespace {
+bool g_ohk_spawn = false;     // in 0x6AE60 for a hostile character
+uint32_t g_ohk_addr = 0;      // the multiplier changed for it, put back after
+float g_ohk_saved = 0;
+
+bool HostileToHunters(uint8_t* base, uint32_t actor) {
+    if (actor < 0x10000 || actor >= 0x4000000) return false;
+    uint32_t def = X86_MEM32(actor + 0x1A8);
+    if (def < 0x10000 || def >= 0x4000000) return false;
+    uint32_t items = X86_MEM32(def + 0x844), count = X86_MEM32(def + 0x848);
+    if (items < 0x10000 || items >= 0x4000000 || count > 64) return false;
+    for (uint32_t k = 0; k < count; k++)
+        if (X86_MEM32(items + 4 * k) == 0) return true;
+    return false;
+}
+}  // namespace
+
+X86_EXTERN_FUNC(__imp__sub_0004BA30);
+X86_FUNC(sub_0004BA30) {
+    __imp__sub_0004BA30(ctx, base);
+    if (!g_ohk_spawn || g_ohk_addr) return;
+    uint32_t table = X86_MEM32(0x312440u), level = ctx.eax;
+    if (table < 0x10000 || table >= 0x4000000 || level >= 8) return;
+    g_ohk_addr = table + level * 36 + 4;
+    g_ohk_saved = X86_MEMF32(g_ohk_addr);
+    X86_MEMF32(g_ohk_addr) = 0.001f;
+}
+
+X86_EXTERN_FUNC(__imp__sub_0006AE60);
+X86_FUNC(sub_0006AE60) {
+    g_ohk_spawn = hunter::g_one_hit_kills && HostileToHunters(base, X86_MEM32(ctx.esp + 8));
+    __imp__sub_0006AE60(ctx, base);
+    if (g_ohk_addr) X86_MEMF32(g_ohk_addr) = g_ohk_saved;
+    g_ohk_spawn = false;
+    g_ohk_addr = 0;
 }
