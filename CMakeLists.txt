@@ -42,6 +42,11 @@ endif()
 # target name = GAME_EXE in build.bat, xbe = GAME_XBE
 add_xbe_image(HunterRedeemer default.xbe game.toml ${GAME_PARTITIONS} game)
 target_sources(HunterRedeemer PRIVATE resources/hunter_redeemer.rc)
+# test-only switches (one_hit_kills): off in every build players get; scripts\build.ps1 -Testing turns them on
+option(HR_TESTING "Build the test-only switches" OFF)
+if(HR_TESTING)
+    target_compile_definitions(HunterRedeemer PRIVATE HR_TESTING=1)
+endif()
 
 # Config.exe: the settings outside the game, in the menus' look (src/common/hunter_ui.cpp), beside HunterRedeemer.exe
 add_executable(Config WIN32 src/config/config.cpp src/common/hunter_ui.cpp resources/hunter_redeemer.rc)

@@ -34,23 +34,30 @@ static void PadHook(int port, input::Pad& p) {
 }
 
 // switches kept in the settings file only while changed (no menu shows them):
-//   one_hit_kills = true  for testing: every monster that appears after it is set dies in one hit (src/game/hooks.cpp)
+//   one_hit_kills = true  for testing, only in builds made with scripts\build.ps1 -Testing: every monster that appears
+//                         after it is set dies in one hit (src/game/hooks.cpp)
 //   aim_assist = 0.5      how far from the aim a shot is pulled onto an enemy, as a share of the game's own: 1 the game's,
 //                         0 none, shots go exactly where the hunter aims (src/game/hooks.cpp)
 namespace hunter {
+#ifdef HR_TESTING
 bool g_one_hit_kills = false;
+#endif
 float g_aim_assist = 1;
 }
 
 static void LoadMore(const void* table) {
     const auto& t = *static_cast<const toml::table*>(table);
+#ifdef HR_TESTING
     hunter::g_one_hit_kills = t["one_hit_kills"].value_or(false);
+#endif
     hunter::g_aim_assist = std::clamp(t["aim_assist"].value_or(1.0f), 0.0f, 1.0f);
 }
 
 static void SaveMore(void* table) {
     auto& t = *static_cast<toml::table*>(table);
+#ifdef HR_TESTING
     if (hunter::g_one_hit_kills) t.insert_or_assign("one_hit_kills", true);
+#endif
     if (hunter::g_aim_assist != 1) t.insert_or_assign("aim_assist", double(hunter::g_aim_assist));
 }
 

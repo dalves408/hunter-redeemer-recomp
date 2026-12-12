@@ -444,6 +444,7 @@ X86_FUNC(sub_000A8F40) {
     __imp__sub_000A8F40(ctx, base);
 }
 
+#ifdef HR_TESTING  // scripts\build.ps1 -Testing only: never in a build players get
 // --- one hit kills (settings: one_hit_kills, for testing) -------------------------------------------------------------
 //
 // A character's health is set as it appears (0x6AE60, the character its second argument): its base health times the
@@ -493,3 +494,4 @@ X86_FUNC(sub_0006AE60) {
     g_ohk_spawn = false;
     g_ohk_addr = 0;
 }
+#endif  // HR_TESTING
