@@ -11,8 +11,9 @@
 //
 // The other way, with the same yes: the newest key list the project has published (the shader-keys release on GitHub,
 // grown from those submissions with scripts/publish_shader_keys.py) is fetched in the background into
-// shader_keys_online.bin beside the exe, and the next start builds its shaders too (gpu/d3d11.cpp StartShaderBuild),
-// so players get them without a new release. A list from a build with another key layout is not kept. Players can
+// shader_keys_online.bin beside the exe; the shaders it adds are built at once on an idle thread
+// (gpu::BuildOnlineKeys) and every start builds the whole list (gpu/d3d11.cpp StartShaderBuild), so players get them
+// without a new release. A list from a build with another key layout is not kept. Players can
 // also download it from the release page and put it beside the exe as shader_keys_online.bin.
 //
 // Without a yes nothing is sent and nothing is fetched: the thread waits until the setting is on (the player may turn
@@ -222,11 +223,24 @@ void UpdateKeys() {
     if (!f) return;
     bool ok = std::fwrite(body.data(), 1, body.size(), f) == body.size();
     ok = std::fclose(f) == 0 && ok;
-    if (ok && MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING))
-        LOGR("shader list: a new list fetched (%zu bytes); its shaders are built at the next start if not this one",
-             body.size());
-    else
+    if (!ok || !MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING)) {
         _wremove(tmp.c_str());
+        return;
+    }
+    // its new shaders are built now, in the background (the startup build read the old list)
+    for (int tries = 0;; tries++) {
+        int n = gpu::BuildOnlineKeys();
+        if (n >= 0) {
+            LOGR("shader list: a new list fetched (%zu bytes), %d new key%s, building them now", body.size(), n,
+                 n == 1 ? "" : "s");
+            break;
+        }
+        if (tries == 60) {
+            LOGR("shader list: a new list fetched (%zu bytes); its shaders are built at the next start", body.size());
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
 }
 
 // the keys in shader_keys_online.bin, hashed as their "HRK1 <base64>" lines: the project has them, so they are not sent

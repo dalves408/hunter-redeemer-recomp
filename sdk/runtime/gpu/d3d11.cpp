@@ -465,6 +465,8 @@ struct Ring {
 class D3D11Backend final : public Backend, public Context {
 public:
     bool Init(uint32_t width, uint32_t height) override;
+    // the keys in shader_keys_online.bin this run has not met, built on an idle thread (the list was just fetched)
+    int BuildOnlineKeys();
     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z,
                uint32_t stencil) override;
     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override;
@@ -817,9 +819,13 @@ private:
     uint64_t fps_n_ = 0;
 };
 
+// the backend that read the key lists at startup, for BuildOnlineKeys (set once Init has started the build)
+std::atomic<D3D11Backend*> g_live{nullptr};
+
 bool D3D11Backend::Init(uint32_t width, uint32_t height) {
     LoadShaderCache();
     StartShaderBuild();
+    g_live = this;
     g_reversed_depth = true;
     guest_w_ = width;
     guest_h_ = height;
@@ -1318,6 +1324,48 @@ void D3D11Backend::StartShaderBuild() {
             }).detach();
         }
     }).detach();
+}
+
+int D3D11Backend::BuildOnlineKeys() {
+    std::vector<KeyRecord> online, fresh;
+    ReadKeys(app::ExeDir() / "shader_keys_online.bin", online);
+    {
+        std::lock_guard lock(cache_mu_);
+        for (KeyRecord& r : online)
+            if (known_keys_.insert(KeyHash(r.kind, r.data.data(), r.data.size())).second) fresh.push_back(std::move(r));
+    }
+    int keys = int(fresh.size());
+    if (!keys) return 0;
+    // one idle thread, the game never waits for it and the startup panel's count is left alone; a shader the game
+    // draws with before it is built is compiled by the game as before
+    std::thread([this, fresh = std::move(fresh)] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
+        auto t0 = std::chrono::steady_clock::now();
+        int built = 0;
+        for (const KeyRecord& r : fresh) {
+            const char* profile = nullptr;
+            std::string src = ShaderKeySource(r.kind, r.data, profile);
+            if (src.empty()) continue;
+            uint64_t h = SourceHash(src, "main", profile);
+            {
+                std::lock_guard lock(cache_mu_);
+                if (disk_.count(h) || blobs_.count(h)) continue;
+            }
+            ComPtr<ID3DBlob> code, err;
+            if (FAILED(hlsl::Compile(src.data(), src.size(), nullptr, "main", profile, D3DCOMPILE_OPTIMIZATION_LEVEL1,
+                                     &code, &err)))
+                continue;
+            std::lock_guard lock(cache_mu_);
+            if (disk_.count(h)) continue;
+            auto* p = static_cast<const uint8_t*>(code->GetBufferPointer());
+            disk_[h].assign(p, p + code->GetBufferSize());
+            SaveShader(h, code.Get());
+            built++;
+        }
+        double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        LOGR("shaders: built %d from the fetched list in %.1f s", built, s);
+    }).detach();
+    return keys;
 }
 
 // the program type of compiled code: 0 pixel, 1 vertex, 2 geometry (the version token that starts its SHEX or SHDR
@@ -4310,6 +4358,11 @@ std::unique_ptr<Backend> CreateBackend() { return std::make_unique<D3D11Backend>
 namespace gpu {
 // backend.h
 bool ShaderBuildStatus(int* done, int* total) { return BuildStatusNow(done, total); }
+
+int BuildOnlineKeys() {
+    D3D11Backend* b = g_live;
+    return b ? b->BuildOnlineKeys() : -1;
+}
 
 std::vector<std::string> SharedShaderKeys(size_t from, std::string* layout) {
     if (layout) *layout = "HRSHKEY1 " + std::to_string(sizeof(PixelKey)) + " " + std::to_string(sizeof(FixedKey));

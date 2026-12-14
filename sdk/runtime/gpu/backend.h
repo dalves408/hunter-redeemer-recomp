@@ -75,5 +75,8 @@ bool ShaderBuildStatus(int* done, int* total);
 // `from` on: the ones read at startup, then each new one as the game first draws with it; *layout is the key
 // layout's line ("HRSHKEY1 <pixel key size> <fixed key size>"), so keys from another build are told apart
 std::vector<std::string> SharedShaderKeys(size_t from, std::string* layout);
+// shader_keys_online.bin was just replaced: its keys this run has not met are built now on an idle thread, so their
+// shaders are ready this run rather than the next; the number of such keys, -1 before the backend has started
+int BuildOnlineKeys();
 
 }  // namespace gpu
