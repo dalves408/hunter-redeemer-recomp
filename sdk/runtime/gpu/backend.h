@@ -78,5 +78,14 @@ std::vector<std::string> SharedShaderKeys(size_t from, std::string* layout);
 // shader_keys_online.bin was just replaced: its keys this run has not met are built now on an idle thread, so their
 // shaders are ready this run rather than the next; the number of such keys, -1 before the backend has started
 int BuildOnlineKeys();
+// new shaders since the last call: built while a draw waited (and the ms it waited), built in the background, and
+// draws skipped while theirs built
+struct ShaderStats {
+    uint32_t waited = 0;
+    uint32_t wait_ms = 0;
+    uint32_t built = 0;
+    uint32_t skipped = 0;
+};
+ShaderStats TakeShaderStats();
 
 }  // namespace gpu

@@ -18,6 +18,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -71,6 +72,13 @@ struct Perf {
              newtex = 0, targets = 0, rtups = 0, shrinks = 0, syncs = 0, psos = 0, shaders = 0, raw = 0, lates = 0;
 };
 Perf g_perf;
+// for the online summary (gpu::TakeShaderStats): shaders a draw waited for, how long, ones built in the background,
+// draws skipped while theirs built
+struct ShaderStatsAtomic {
+    std::atomic<uint32_t> waited{0}, built{0}, skipped{0};
+    std::atomic<uint64_t> wait_us{0};
+};
+ShaderStatsAtomic g_shader_stats;
 struct PerfScope {
     double& acc;
     bool on = diag::Perf();
@@ -548,7 +556,7 @@ private:
     bool AssembleDraw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices,
                       Assembled& a);
     bool BindTargets(const State& s);
-    void EnsureVertexShader(const State& s, const Assembled& a, DrawShaders& sh);
+    void EnsureVertexShader(const State& s, const Assembled& a, DrawShaders& sh, bool wait);
     bool BindStageTexturesAndTargets(const State& s, DrawTextures& stages);
     ID3D11ShaderResourceView* BindTexture(const State& s, int stage, DrawTextures& stages);
     ID3D11ShaderResourceView* BindTargetTexture(const State& s, int stage, const TextureDesc& d, Target& t, bool box,
@@ -561,7 +569,7 @@ private:
     void LatchPackKey(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint32_t* colours);
     void LatchPackImage(Tex& tx);
     void CreatePackTexture(Tex& r, const texturedumper::Image& img);
-    void EnsurePixelShader(const PixelKey& pk, DrawShaders& sh);
+    void EnsurePixelShader(const PixelKey& pk, DrawShaders& sh, bool wait);
     void BuildPipelineKey(const State& s, const Assembled& a, uint64_t vh, uint64_t ph, PsoKey& k);
     void KeyDepthStencil(const State& s, const Assembled& a, PsoKey& k);
     const Pipeline* EnsurePipeline(const PsoKey& k, const DrawShaders& sh);
@@ -730,6 +738,28 @@ private:
     std::atomic<bool> device_ready_{false};  // StartShaderBuild runs before CreateDevice
     void WarmShaders();
     std::unordered_map<uint64_t, uint64_t> shader_src_;  // vertex and pixel program keys to source hash
+    // A draw whose vertex or pixel shader is not built yet hands the build to a background thread and is skipped until
+    // the shader is ready, a frame or a few later: built on the spot, each new shader held the frame 35 to 80 ms, and
+    // online every PC waits for the slowest, so one player's new effect stuttered the game for everyone. A draw whose
+    // result the game reads back (a visibility count, a target the CPU reads) still waits, as does every draw with
+    // wait_for_shaders = true in settings.toml. blobs_ stays the render thread's: the builders leave their results in
+    // built_, which Ready moves over
+    struct ShaderJob {
+        std::string src;
+        const char* entry;
+        const char* profile;
+        uint64_t hash;
+    };
+    std::mutex job_mu_;  // jobs_ and built_
+    std::condition_variable job_cv_;
+    std::deque<ShaderJob> jobs_;
+    std::unordered_map<uint64_t, ComPtr<ID3DBlob>> built_;  // null: the compile failed
+    std::unordered_set<uint64_t> queued_;                    // render thread: sent to the builders, not taken yet
+    bool builders_ = false;
+    bool wait_all_ = false;  // wait_for_shaders
+    ID3DBlob* Ready(uint64_t hash, bool& found);
+    ID3DBlob* Shader(const std::string& src, const char* entry, const char* profile, uint64_t& hash, bool wait);
+    void BuildInBackground(ShaderJob job);
     std::unordered_map<uint64_t, ComPtr<ID3D11VertexShader>> vs_;
     std::unordered_map<uint64_t, ComPtr<ID3D11PixelShader>> ps_;
     std::unordered_map<uint64_t, ComPtr<ID3D11GeometryShader>> gs_;
@@ -960,6 +990,7 @@ void D3D11Backend::LoadSettings() {
     scale_ = app::RenderScale(guest_h_);
     wide_ = app::WideFactor();
     texturedumper::Update();
+    wait_all_ = app::Get().wait_for_shaders;
     ext_ = g_extension.get();
     if (ext_) {
         ext_->Settings();
@@ -1501,8 +1532,12 @@ ID3DBlob* D3D11Backend::Compile(const std::string& src, const char* entry, const
     ComPtr<ID3DBlob> err;
     PerfScope perf_compile{g_perf.compile};
     g_perf.shaders++;
+    auto t0 = std::chrono::steady_clock::now();
     HRESULT hr = hlsl::Compile(src.data(), src.size(), nullptr, entry, profile,
                             D3DCOMPILE_OPTIMIZATION_LEVEL1, &code, &err);
+    g_shader_stats.waited++;
+    g_shader_stats.wait_us += uint64_t(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
     if (FAILED(hr)) {
         LOGE("d3d11: %s compile failed: %s", profile, err ? static_cast<const char*>(err->GetBufferPointer()) : "?");
         LOGE("%s", src.c_str());
@@ -1514,6 +1549,92 @@ ID3DBlob* D3D11Backend::Compile(const std::string& src, const char* entry, const
     blobs_[hash] = code;
     SaveShader(hash, code.Get());
     return code.Get();
+}
+
+// a shader already built: compiled this run, in shaders.cache, or just finished by a builder thread
+ID3DBlob* D3D11Backend::Ready(uint64_t hash, bool& found) {
+    found = true;
+    {
+        std::lock_guard lock(cache_mu_);
+        if (auto it = blobs_.find(hash); it != blobs_.end()) return it->second.Get();
+        if (auto d = disk_.find(hash); d != disk_.end()) {
+            ComPtr<ID3DBlob> cached;
+            if (SUCCEEDED(hlsl::CreateBlob(d->second.size(), &cached))) {
+                std::memcpy(cached->GetBufferPointer(), d->second.data(), d->second.size());
+                disk_.erase(d);
+                blobs_[hash] = cached;
+                return cached.Get();
+            }
+        }
+    }
+    if (queued_.count(hash)) {
+        ComPtr<ID3DBlob> code;
+        {
+            std::lock_guard lock(job_mu_);
+            auto it = built_.find(hash);
+            if (it != built_.end()) {
+                code = std::move(it->second);
+                built_.erase(it);
+                queued_.erase(hash);
+                std::lock_guard cache(cache_mu_);
+                blobs_[hash] = code;  // null when it failed: the draw stays skipped, as on the spot
+                return code.Get();
+            }
+        }
+    }
+    found = false;
+    return nullptr;
+}
+
+// the shader for a draw: ready, built now (wait), or queued for the builders and null until they finish
+ID3DBlob* D3D11Backend::Shader(const std::string& src, const char* entry, const char* profile, uint64_t& hash,
+                               bool wait) {
+    hash = SourceHash(src, entry, profile);
+    bool found;
+    if (ID3DBlob* b = Ready(hash, found); found) return b;
+    if (wait || wait_all_) return Compile(src, entry, profile, hash);
+    if (queued_.insert(hash).second) BuildInBackground({src, entry, profile, hash});
+    return nullptr;
+}
+
+void D3D11Backend::BuildInBackground(ShaderJob job) {
+    {
+        std::lock_guard lock(job_mu_);
+        jobs_.push_back(std::move(job));
+    }
+    job_cv_.notify_one();
+    if (builders_) return;
+    builders_ = true;
+    // a few threads below the game's: a new area can bring dozens of shaders at once
+    unsigned n = std::clamp(std::thread::hardware_concurrency() / 4, 1u, 3u);
+    for (unsigned i = 0; i < n; i++) {
+        std::thread([this] {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            for (;;) {
+                ShaderJob j;
+                {
+                    std::unique_lock lock(job_mu_);
+                    job_cv_.wait(lock, [this] { return !jobs_.empty(); });
+                    j = std::move(jobs_.front());
+                    jobs_.pop_front();
+                }
+                ComPtr<ID3DBlob> code, err;
+                if (FAILED(hlsl::Compile(j.src.data(), j.src.size(), nullptr, j.entry, j.profile,
+                                         D3DCOMPILE_OPTIMIZATION_LEVEL1, &code, &err))) {
+                    LOGE("d3d11: %s compile failed: %s", j.profile,
+                         err ? static_cast<const char*>(err->GetBufferPointer()) : "?");
+                    LOGE("%s", j.src.c_str());
+                    code.Reset();
+                } else {
+                    std::lock_guard lock(cache_mu_);
+                    SaveShader(j.hash, code.Get());
+                }
+                g_shader_stats.built++;
+                std::lock_guard lock(job_mu_);
+                built_[j.hash] = std::move(code);
+            }
+        }).detach();
+    }
 }
 
 ID3D11VertexShader* D3D11Backend::VertexShader(uint64_t hash, ID3DBlob* b) {
@@ -2387,16 +2508,19 @@ std::string VertexHlsl(const State& s, const Assembled& a, const DrawShaders& sh
     return FixedVertexHlsl(a.regs, a.pretransformed, a.decode, sh.fk);
 }
 
-// sets sh.vh and sh.vs_code, compiling the shader on a cache miss
-void D3D11Backend::EnsureVertexShader(const State& s, const Assembled& a, DrawShaders& sh) {
+// sets sh.vh and sh.vs_code (null while it builds in the background, see Shader)
+void D3D11Backend::EnsureVertexShader(const State& s, const Assembled& a, DrawShaders& sh, bool wait) {
     auto vit = shader_src_.find(sh.vkey);
-    if (vit != shader_src_.end()) {
-        sh.vs_code = blobs_[vit->second].Get();
+    bool known = vit != shader_src_.end();
+    if (known) {
         sh.vh = vit->second;
-        return;
+        bool found;
+        sh.vs_code = Ready(sh.vh, found);
+        if (found || (!wait && !wait_all_ && queued_.count(sh.vh))) return;
     }
     std::string src = ReversedDepthHlsl(VertexHlsl(s, a, sh));
-    sh.vs_code = Compile(sh.quad ? QuadHlsl(std::move(src)) : src, "main", "vs_5_0", sh.vh);
+    sh.vs_code = Shader(sh.quad ? QuadHlsl(std::move(src)) : src, "main", "vs_5_0", sh.vh, wait);
+    if (known) return;
     shader_src_[sh.vkey] = sh.vh;
     if (sh.prog) {
         const std::vector<uint32_t>& program = s.vs->program;
@@ -2430,16 +2554,19 @@ bool D3D11Backend::BindStageTexturesAndTargets(const State& s, DrawTextures& sta
 
 constexpr uint64_t kPixelKeySalt = 0x9E3779B97F4A7C15ull;
 
-// sets sh.ph and sh.ps_code, compiling the shader on a cache miss
-void D3D11Backend::EnsurePixelShader(const PixelKey& pk, DrawShaders& sh) {
+// sets sh.ph and sh.ps_code (null while it builds in the background, see Shader)
+void D3D11Backend::EnsurePixelShader(const PixelKey& pk, DrawShaders& sh, bool wait) {
     // pixel shaders share the map with vertex shaders, the salt keeps their keys apart
     auto pit = shader_src_.find(sh.pkey ^ kPixelKeySalt);
-    if (pit != shader_src_.end()) {
-        sh.ps_code = blobs_[pit->second].Get();
+    bool known = pit != shader_src_.end();
+    if (known) {
         sh.ph = pit->second;
-        return;
+        bool found;
+        sh.ps_code = Ready(sh.ph, found);
+        if (found || (!wait && !wait_all_ && queued_.count(sh.ph))) return;
     }
-    sh.ps_code = Compile(PixelHlsl(pk), "main", "ps_5_0", sh.ph);
+    sh.ps_code = Shader(PixelHlsl(pk), "main", "ps_5_0", sh.ph, wait);
+    if (known) return;
     shader_src_[sh.pkey ^ kPixelKeySalt] = sh.ph;
     RecordKey(kKeyPixel, &pk, sizeof(pk));
 }
@@ -3165,7 +3292,9 @@ void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     DrawShaders sh = ClassifyShaders(s, a, count);
     if (sh.prog) EnsureProgramHash(s);
     sh.vkey = VertexKey(s, a, sh);
-    EnsureVertexShader(s, a, sh);
+    // the game reads this draw's result back (pixels counted, a target the CPU reads): its shaders are built now
+    bool wait = s.simple[kMCountEnable >> 2] || (bound_rt_ && !bound_rt_->read.empty());
+    EnsureVertexShader(s, a, sh, wait);
 
     // stage textures, then the pixel shader made for them
     DrawTextures stages;
@@ -3173,8 +3302,11 @@ void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     PixelKey pk = MakePixelKey(s, stages.info);
     pk.quad = sh.quad;
     sh.pkey = Hash(&pk, sizeof(pk));
-    EnsurePixelShader(pk, sh);
-    if (!sh.vs_code || !sh.ps_code) return;
+    EnsurePixelShader(pk, sh, wait);
+    if (!sh.vs_code || !sh.ps_code) {
+        if (queued_.count(sh.vh) || queued_.count(sh.ph)) g_shader_stats.skipped++;
+        return;
+    }
 
     // pipeline
     PsoKey k;
@@ -4362,6 +4494,15 @@ bool ShaderBuildStatus(int* done, int* total) { return BuildStatusNow(done, tota
 int BuildOnlineKeys() {
     D3D11Backend* b = g_live;
     return b ? b->BuildOnlineKeys() : -1;
+}
+
+ShaderStats TakeShaderStats() {
+    ShaderStats st;
+    st.waited = g_shader_stats.waited.exchange(0);
+    st.wait_ms = uint32_t(g_shader_stats.wait_us.exchange(0) / 1000);
+    st.built = g_shader_stats.built.exchange(0);
+    st.skipped = g_shader_stats.skipped.exchange(0);
+    return st;
 }
 
 std::vector<std::string> SharedShaderKeys(size_t from, std::string* layout) {

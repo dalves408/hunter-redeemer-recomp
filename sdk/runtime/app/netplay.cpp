@@ -29,6 +29,7 @@
 #include "app/chatq.h"
 #include "app/lobby.h"
 #include "core/log.h"
+#include "gpu/backend.h"
 #include "kernel/kernel.h"
 
 #pragma comment(lib, "ws2_32.lib")
@@ -112,6 +113,11 @@ struct State {
     int npoke = 0;
     char pname[kPorts][33] = {};    // each game port's player
     uint32_t wait_since = 0;        // the game thread has waited for a player since (ms), 0 not waiting
+    // the minute's summary, logged with the hash count every 3600 frames (game thread): the time waited for each
+    // port's player and the waits over 100 ms, and this PC's slow frames (over 50 ms of its own work)
+    uint32_t min_wait_ms[kPorts] = {}, min_waits[kPorts] = {};
+    uint32_t min_slow = 0, min_slow_ms = 0;
+    uint32_t work_from = 0;  // the last frame's wait ended (ms), 0 none yet
     // the saves: the host's are everyone's (each PC's own saves would part the games at once)
     std::filesystem::path data_dir, online_dir;
     std::vector<SaveFile> files;    // host
@@ -1201,6 +1207,34 @@ int LocalController(int port) {
     return k;
 }
 
+// where the last minute's time went: waits for each player, this PC's slow frames, its new shaders (a stutter report
+// shows on whose PC it began: each PC logs its own)
+void LogMinute() {
+    std::string line;
+    char b[160];
+    for (int p = 0; p < kPorts; p++) {
+        if (!g->min_wait_ms[p]) continue;
+        std::snprintf(b, sizeof(b), "%swaited %.1f s for %s (%u waits over 100 ms)", line.empty() ? "" : ", ",
+                      g->min_wait_ms[p] / 1000.0, g->pname[p][0] ? g->pname[p] : "a player", g->min_waits[p]);
+        line += b;
+        g->min_wait_ms[p] = g->min_waits[p] = 0;
+    }
+    if (g->min_slow) {
+        std::snprintf(b, sizeof(b), "%s%u slow frames here (%.1f s)", line.empty() ? "" : ", ", g->min_slow,
+                      g->min_slow_ms / 1000.0);
+        line += b;
+        g->min_slow = g->min_slow_ms = 0;
+    }
+    gpu::ShaderStats st = gpu::TakeShaderStats();
+    if (st.waited || st.built || st.skipped) {
+        std::snprintf(b, sizeof(b), "%sshaders: %u built while the game waited (%.1f s), %u in the background (%u draws "
+                      "skipped meanwhile)", line.empty() ? "" : ", ", st.waited, st.wait_ms / 1000.0, st.built,
+                      st.skipped);
+        line += b;
+    }
+    LOGR("netplay: the last minute: %s", line.empty() ? "no waits or slow frames" : line.c_str());
+}
+
 void Pads(uint32_t f, input::Pad out[4]) {
     // the first frame waits for everyone (connecting); then the game plays alone if nobody came
     if (!g->connected) {
@@ -1249,7 +1283,15 @@ void Pads(uint32_t f, input::Pad out[4]) {
     }
     SendInput();
     uint32_t t0 = Ms(), last_send = t0;
+    if (g->work_from) {
+        uint32_t work = t0 - g->work_from;
+        if (work > 50) {
+            g->min_slow++;
+            g->min_slow_ms += work;
+        }
+    }
     bool said = false;
+    int first_miss = -1;
     for (;;) {
         unsigned miss = 0;
         {
@@ -1283,6 +1325,7 @@ void Pads(uint32_t f, input::Pad out[4]) {
                 break;
             }
             g->wait_port = Ctz(miss);
+            if (first_miss < 0) first_miss = Ctz(miss);
             if (!g->wait_since) g->wait_since = t0;
             g->wake.wait_for(l, std::chrono::milliseconds(4));
         }
@@ -1290,7 +1333,7 @@ void Pads(uint32_t f, input::Pad out[4]) {
             SendInput();
             last_send = Ms();
         }
-        if (!said && Ms() - t0 > 500) {
+        if (!said && Ms() - t0 > 200) {
             said = true;
             LOGR("netplay: waiting for port %d at frame %u", Ctz(miss) + 1, f);
         }
@@ -1299,6 +1342,10 @@ void Pads(uint32_t f, input::Pad out[4]) {
     g->wait_since = 0;
     uint32_t waited = Ms() - t0;
     if (said) LOGR("netplay: going again at frame %u after %u ms", f, waited);
+    if (first_miss >= 0) {
+        g->min_wait_ms[first_miss] += waited;
+        if (waited > 100) g->min_waits[first_miss]++;
+    }
     // A short wait is made up: the game runs its next frames back to back until it is on time again. Held instead,
     // every wait was lost for good, and with 3 or 4 PCs someone waits a little nearly every frame, so they all
     // slowed each other down (intros at half speed, the sound breaking up). A long stall (a player dropping, a
@@ -1315,9 +1362,12 @@ void Pads(uint32_t f, input::Pad out[4]) {
             if (ahead > lag + 1) kernel::sched::Hold(1000000);
         }
     }
-    if (f % 3600 == 0)
+    if (f % 3600 == 0) {
         LOGR("netplay: frame %u: %u hashes compared, %u blips, %s", f, g->compared, g->blips,
              g->desync ? "OUT OF SYNC" : "in sync");
+        LogMinute();
+    }
+    g->work_from = Ms();
 }
 
 void NoteHash(uint32_t f, uint64_t h) {
