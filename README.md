@@ -1,5 +1,7 @@
 # Hunter: The Reckoning - Redeemer - XBE Recomp
 
+[![Join the Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/3PEbG27wYU)
+
 An unofficial native Windows port of the original Xbox game *Hunter: The Reckoning - Redeemer* (Vivendi / High Voltage,
 2003), made by statically recompiling its `default.xbe` to x64 C++ with the
 [Xbox XBE Recomp](https://github.com/TGP482/XboxXBE-Recomp) SDK (copied into `sdk/` and changed here).
