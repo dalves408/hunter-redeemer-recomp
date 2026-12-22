@@ -19,6 +19,7 @@
 
 #include "app/app.h"
 #include "core/log.h"
+#include "cpu/det_math.h"
 #include "xdk/hle.h"
 
 // --- widescreen (settings: widescreen) -------------------------------------------------------------------------------
@@ -315,7 +316,7 @@ X86_FUNC(sub_0014E7B0) {
     std::memcpy(&by, base + v + 4, 4);
     float al = std::sqrt(ax * ax + ay * ay), bl = std::sqrt(bx * bx + by * by);
     if (!(al > 0.5f && al < 1.5f && bl > 1e-4f)) return;
-    float diff = std::atan2((bx * ay - by * ax) / (al * bl), (ax * bx + ay * by) / (al * bl));
+    float diff = detm::atan2((bx * ay - by * ax) / (al * bl), (ax * bx + ay * by) / (al * bl));
     if (std::fabs(diff) > 50.0f * 3.14159265f / 180.0f) return;
     float nx = ax / al * bl, ny = ay / al * bl;
     std::memcpy(base + v, &nx, 4);
@@ -463,8 +464,8 @@ X86_FUNC(sub_000A8F40) {
             float tx = X86_MEMF32(target + 0xFF8) - X86_MEMF32(self + 0xFF8);
             float ty = X86_MEMF32(target + 0xFFC) - X86_MEMF32(self + 0xFFC);
             float al = std::sqrt(ax * ax + ay * ay), tl = std::sqrt(tx * tx + ty * ty);
-            float limit = std::atan(0.5f * assist);  // the game's half width, a slope of 0.5 (about 27 degrees)
-            if (al > 1e-4f && tl > 1e-4f && (ax * tx + ay * ty) / (al * tl) < std::cos(limit))
+            float limit = detm::atan(0.5f * assist);  // the game's half width, a slope of 0.5 (about 27 degrees)
+            if (al > 1e-4f && tl > 1e-4f && (ax * tx + ay * ty) / (al * tl) < detm::cos(limit))
                 X86_MEM32(self + 0x108C) = 0;
         }
     }

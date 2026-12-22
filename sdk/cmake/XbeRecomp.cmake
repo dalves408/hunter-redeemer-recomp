@@ -56,6 +56,17 @@ set(XBE_IMGUI_SOURCES
     ${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp
     ${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp)
 
+# Correctly rounded maths for everything that can change the game's state (runtime/cpu/det_math.h): the same answers
+# on every platform, so Windows, Linux and Android stay in lockstep online (external/core-math/README.md)
+set(XBE_CORE_MATH_FUNCTIONS sin cos tan asin acos atan atan2 exp2 log log2 log10 pow)
+set(XBE_CORE_MATH_SOURCES ${XBE_SDK_DIR}/runtime/cpu/det_fma.c)
+foreach(fn ${XBE_CORE_MATH_FUNCTIONS})
+    list(APPEND XBE_CORE_MATH_SOURCES ${XBE_SDK_DIR}/external/core-math/${fn}/${fn}.c)
+endforeach()
+add_library(xbe_core_math STATIC ${XBE_CORE_MATH_SOURCES})
+target_include_directories(xbe_core_math PRIVATE ${XBE_SDK_DIR}/external/core-math)
+target_compile_options(xbe_core_math PRIVATE -O2 -ffp-contract=off -w "SHELL:-include xbe_cm_config.h")
+
 file(GLOB XBE_RUNTIME_SOURCES CONFIGURE_DEPENDS ${XBE_SDK_DIR}/runtime/*/*.cpp)
 # SDL's headers go to the input code alone (it is linked LINK_ONLY)
 set_source_files_properties(${XBE_SDK_DIR}/runtime/core/input.cpp PROPERTIES INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include")
@@ -103,17 +114,18 @@ function(add_xbe_image target xbe config partitions game_dir)
     target_include_directories(${target}_code PRIVATE ${XBE_SDK_DIR}/runtime ${GEN})
     target_include_directories(${target}_code SYSTEM PRIVATE ${XBE_SDK_DIR}/runtime/cpu/freestanding)
     target_compile_definitions(${target}_code PRIVATE XBE_STATIC_GAME_CODE)
+    # -ffp-contract=off: no fused multiply-adds, which arm64 compilers make by default and x86-64 ones don't
     target_compile_options(${target}_code PRIVATE -fms-compatibility-version=19.40 -O2 -fno-strict-aliasing -nostdinc
-        -nostdinc++ -w)
+        -nostdinc++ -w -ffp-contract=off)
 
     add_executable(${target} WIN32 ${XBE_RUNTIME_SOURCES} ${XBE_HOST_SOURCES} ${GAME_SOURCES} ${XBE_IMGUI_SOURCES} ${XBE_HASH}
                    $<TARGET_OBJECTS:${target}_code>)
     add_dependencies(${target} recompile_${target})
     target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${XBE_SDK_DIR}/runtime ${GEN})
     target_include_directories(${target} SYSTEM PRIVATE ${imgui_SOURCE_DIR} ${CMAKE_BINARY_DIR}/generated ${XBE_SDK_DIR}/external)
-    target_compile_options(${target} PRIVATE -fno-strict-aliasing)
+    target_compile_options(${target} PRIVATE -fno-strict-aliasing -ffp-contract=off)
     target_compile_definitions(${target} PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS XBE_STATIC_GAME_CODE)
-    target_link_libraries(${target} PRIVATE tomlplusplus::tomlplusplus $<LINK_ONLY:SDL3::SDL3-static> d3d11 dxgi dxguid xaudio2 ole32 windowscodecs dbghelp winmm dwmapi ws2_32)
+    target_link_libraries(${target} PRIVATE xbe_core_math tomlplusplus::tomlplusplus $<LINK_ONLY:SDL3::SDL3-static> d3d11 dxgi dxguid xaudio2 ole32 windowscodecs dbghelp winmm dwmapi ws2_32)
     # /opt:noicf: every recompiled function keeps an address of its own (the guest address table maps to them)
     target_link_options(${target} PRIVATE -fuse-ld=lld -g -Wl,/opt:noicf)
     # Microsoft's HLSL compiler (Windows SDK redistributable) beside the game under a name of its own, which the game

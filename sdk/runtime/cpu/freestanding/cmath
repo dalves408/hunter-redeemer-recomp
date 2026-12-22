@@ -11,7 +11,25 @@
 #define FP_INFINITE 1
 #define FP_NAN 2
 
+// sin, cos, tan, atan2, log2 and exp2 (the x87's fsin, fcos, fptan, fpatan, fyl2x, f2xm1...) are CORE-MATH's
+// correctly rounded ones, linked into the executable (cpu/det_math.h): the same on every platform, so online play
+// stays in lockstep across Windows, Linux and Android. The rest are exact everywhere and stay the compiler's.
+extern "C" {
+double cr_sin(double);
+double cr_cos(double);
+double cr_tan(double);
+double cr_atan2(double, double);
+double cr_log2(double);
+double cr_exp2(double);
+}
+
 namespace std {
+#define X86_DET1(name)                                                     \
+    inline double name(double v) { return cr_##name(v); }                  \
+    inline float name(float v) { return float(cr_##name(double(v))); }
+#define X86_DET2(name)                                                                       \
+    inline double name(double a, double b) { return cr_##name(a, b); }                      \
+    inline float name(float a, float b) { return float(cr_##name(double(a), double(b))); }
 #define X86_MATH1(name)                                               \
     inline double name(double v) { return __builtin_##name(v); }      \
     inline float name(float v) { return __builtin_##name##f(v); }
@@ -19,19 +37,21 @@ namespace std {
     inline double name(double a, double b) { return __builtin_##name(a, b); }  \
     inline float name(float a, float b) { return __builtin_##name##f(a, b); }
 X86_MATH1(sqrt)
-X86_MATH1(sin)
-X86_MATH1(cos)
-X86_MATH1(tan)
-X86_MATH1(log2)
-X86_MATH1(exp2)
+X86_DET1(sin)
+X86_DET1(cos)
+X86_DET1(tan)
+X86_DET1(log2)
+X86_DET1(exp2)
 X86_MATH1(fabs)
 X86_MATH1(floor)
 X86_MATH1(ceil)
 X86_MATH1(trunc)
 X86_MATH1(nearbyint)
-X86_MATH2(atan2)
+X86_DET2(atan2)
 X86_MATH2(fmod)
 X86_MATH2(remainder)
+#undef X86_DET1
+#undef X86_DET2
 #undef X86_MATH1
 #undef X86_MATH2
 inline double ldexp(double v, int e) { return __builtin_ldexp(v, e); }
