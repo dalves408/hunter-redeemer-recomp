@@ -29,6 +29,11 @@ MAGIC = b'HRSHKEY1'
 HEADER = struct.Struct('<8sII')  # magic, sizeof(PixelKey), sizeof(FixedKey)
 
 
+def clean(kind, data):
+    """A fixed function key without what builds before 1.0.4 left in its last 4 bytes (d3d11.cpp, FixedVertexKey::pad)."""
+    return (kind, data[:44] + b'\x00\x00\x80\x3f') if kind == 2 and len(data) == 48 else (kind, data)
+
+
 def read_list(path):
     """(header, [(kind, data)]) from a key file."""
     data = path.read_bytes()
@@ -42,7 +47,7 @@ def read_list(path):
         if at + 5 + size > len(data):
             print(f'{path}: {len(data) - at} trailing bytes ignored (an interrupted write)')
             break
-        keys.append((kind, data[at + 5:at + 5 + size]))
+        keys.append(clean(kind, data[at + 5:at + 5 + size]))
         at += 5 + size
     return header, keys
 
@@ -68,7 +73,7 @@ def read_text(path, header):
             damaged += 1
             continue
         if raw:
-            keys.append((raw[0], raw[1:]))
+            keys.append(clean(raw[0], raw[1:]))
     if damaged:
         print(f'{path}: {damaged} damaged keys skipped')
     if skipped:

@@ -49,6 +49,8 @@ Sharing new shaders: after the first shader build the game asks once (A yes, B n
 your PC builds that the game does not ship yet to the project, and downloads the project's newest shader list at each
 start, so fewer players stutter; only shader data goes either way, no names, saves or PC details. With no, nothing is
 sent and nothing is downloaded. Change it at any time with **Share new shaders** in F1 > CONTROLS or in Config.exe.
+On Linux and Android the shader data includes which shaders are drawn together and with what drawing settings, because
+a phone's graphics driver has to prepare each such pair.
 
 ## Online play
 
@@ -177,7 +179,7 @@ each drawn menu as a BMP there, for checking the menus without a screen capture.
   cover and Prima's strategy guide (scans in `art/source/`, not in the repository; the scripts write the 20 icon
   choices to `art/icons/`, number 19 is the one in use). `installer/art/`: Setup's side, corner and background images.
 - Not in the repository: the game files (`assets/`), the recompiled code (`generated/`), the extracted and upscaled
-  textures (`texturepack/`), `installer/shader_keys.bin` (it can hold the game's shader programs) and builds.
+  textures (`texturepack/`), `installer/shader_keys.bin` (it can hold the game's shader programs), `installer/pipelines.bin` and builds.
   `python -I tools/audit_repo.py` checks what git would publish.
 - `tools/`: disc and XBE tools (`xiso.py`, `xbeinfo.py`, `xbedis.py`, `oovpa_scan.py`, `crashsite.py`) and
   `tools/win/env.cmd`. Textures: `jam.py` reads the game's .jam archives; `extract_textures.py` writes every texture
@@ -212,6 +214,9 @@ each drawn menu as a BMP there, for checking the menus without a screen capture.
   for the next release. `python -I scripts/publish_shader_keys.py <the same>` also uploads the grown list to the
   `shader-keys` release, which the game fetches at each start into `shader_keys_online.bin` when the player said yes
   to sharing (players get the new shaders without a new release; anyone can also download it there by hand).
+- Pipelines (Linux and Android): a phone's driver takes up to 30 ms to build one, so each the game draws with is kept in
+  `pipelines_local.bin` and built in the background at the next start, with those in the shipped `pipelines.bin`.
+  They are shared, merged (`scripts/merge_pipelines.py`) and published with the shader keys.
 - `XBE_CAPTURE_DIR=<dir>`: F3 saves the next frame's draws and targets there (`final.bmp` is what the game drew). F3
   also writes every guest thread's registers and stack to the log.
 - `Config.exe --shot <file.bmp> [controls]` draws its window to a BMP without showing it.

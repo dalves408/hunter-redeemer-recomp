@@ -41,7 +41,7 @@ sed -i 's/.*/"&"/' "$O/java.txt"
 javac -nowarn --release 11 -cp "$JAR" -d "$O/classes" @"$O/java.txt" 2> "$O/javac.log" || { cat "$O/javac.log"; exit 1; }
 find "$O/classes" -name '*.class' -print0 | xargs -0 "$BT/d8" --release --min-api 30 --lib "$JAR" --output "$O/stage"
 mkdir -p "$O/stage/assets"
-cp "$SRC/installer/shader_keys.bin" "$O/stage/assets/"
+cp "$SRC/installer/shader_keys.bin" "$SRC/installer/pipelines.bin" "$O/stage/assets/"
 python3 - "$O" <<'PY'
 import os, shutil, sys, zipfile
 o = sys.argv[1]

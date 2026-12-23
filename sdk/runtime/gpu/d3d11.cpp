@@ -61,6 +61,9 @@ struct HoldContext {
     HoldContext();
     ~HoldContext();
 };
+uint64_t ShaderContent(const void* code, size_t n);
+std::vector<uint64_t> PipelineShaders();
+void MakePipelinesAhead(std::unordered_map<uint64_t, std::vector<uint8_t>> codes);
 }
 #endif
 
@@ -837,6 +840,9 @@ private:
     std::vector<ComPtr<ID3D11DeviceChild>> warm_;
     std::atomic<bool> device_ready_{false};  // StartShaderBuild runs before CreateDevice
     void WarmShaders();
+#ifndef _WIN32
+    void WarmPipelines();  // those of earlier runs, made before the game draws with them
+#endif
     std::unordered_map<uint64_t, uint64_t> shader_src_;  // vertex and pixel program keys to source hash
     // A draw whose vertex or pixel shader is not built yet hands the build to a background thread and is skipped until
     // the shader is ready, a frame or a few later: built on the spot, each new shader held the frame 35 to 80 ms, and
@@ -1213,13 +1219,18 @@ struct KeysHeader {
     uint32_t pixel_key, fixed_key;  // sizeof(PixelKey), sizeof(FixedKey): another build's layout is not read
 };
 
+constexpr uint32_t kKeyPad = 0x3F800000;
 struct FixedVertexKey {
     uint16_t regs;
     uint8_t pretransformed, quad;
     uint32_t reserved;
     uint64_t decode;
     FixedKey fk;
+    // Once padding, with whatever was there: on Windows nearly always this, which the lists therefore have; on ARM
+    // something else every run, and the same key looked new each time. No shader is made from it.
+    uint32_t pad = kKeyPad;
 };
+static_assert(sizeof(FixedVertexKey) == 48);
 
 struct ProgramVertexKey {
     uint16_t regs;
@@ -1280,6 +1291,8 @@ bool ReadKeys(const std::filesystem::path& path, std::vector<KeyRecord>& out) {
         if (std::fread(&kind, 1, 1, f) != 1 || std::fread(&size, 4, 1, f) != 1 || size > (1u << 20)) break;
         KeyRecord r{kind, std::vector<uint8_t>(size)};
         if (std::fread(r.data.data(), 1, size, f) != size) break;
+        if (kind == kKeyFixedVertex && size == sizeof(FixedVertexKey))
+            std::memcpy(r.data.data() + offsetof(FixedVertexKey, pad), &kKeyPad, 4);
         out.push_back(std::move(r));
     }
     std::fclose(f);
@@ -1365,7 +1378,7 @@ void D3D11Backend::StartShaderBuild() {
     // this PC's keys the shipped list lacks, into the log for reports
     int extra = 0, logged = 0;
     for (const KeyRecord& r : local) {
-        if (shipped_hashes.count(KeyHash(r.kind, r.data.data(), r.data.size()))) continue;
+        if (!shipped_hashes.insert(KeyHash(r.kind, r.data.data(), r.data.size())).second) continue;
         extra++;
         std::string line = KeyLine(r.kind, r.data.data(), r.data.size());
         if (logged < 3000) {
@@ -1521,7 +1534,45 @@ static int ShaderType(const std::vector<uint8_t>& c) {
     return -1;
 }
 
+#ifndef _WIN32
+void D3D11Backend::WarmPipelines() {
+    static std::atomic<bool> once{false};
+    if (once.exchange(true)) return;
+    std::thread([this] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
+        while (!device_ready_) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        std::unordered_map<uint64_t, std::vector<uint8_t>> codes;
+        for (uint64_t h : d3dvk::PipelineShaders()) codes[h];
+        if (codes.empty()) return;
+        std::vector<uint64_t> all;
+        {
+            std::lock_guard lock(cache_mu_);
+            for (auto& e : disk_) all.push_back(e.first);
+        }
+        // one at a time: the game needs the lock for its own shaders, and takes those out of disk_
+        for (uint64_t k : all) {
+            std::lock_guard lock(cache_mu_);
+            const uint8_t* p = nullptr;
+            size_t n = 0;
+            if (auto d = disk_.find(k); d != disk_.end()) {
+                p = d->second.data();
+                n = d->second.size();
+            } else if (auto b = blobs_.find(k); b != blobs_.end() && b->second) {
+                p = static_cast<const uint8_t*>(b->second->GetBufferPointer());
+                n = b->second->GetBufferSize();
+            }
+            if (!p) continue;
+            if (auto c = codes.find(d3dvk::ShaderContent(p, n)); c != codes.end()) c->second.assign(p, p + n);
+        }
+        d3dvk::MakePipelinesAhead(std::move(codes));
+    }).detach();
+}
+#endif
+
 void D3D11Backend::WarmShaders() {
+#ifndef _WIN32
+    WarmPipelines();
+#endif
     // XBE_WARM_SHADERS=1 does it on Windows too, to test it
     if (!hlsl::UnderWine() && !GetEnvironmentVariableW(L"XBE_WARM_SHADERS", nullptr, 0)) return;
     std::vector<std::vector<uint8_t>> codes;

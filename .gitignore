@@ -47,3 +47,4 @@ __pycache__/
 
 # the shader keys players' games recorded: they can hold the game's own vertex shader programs (ships in Setup)
 /installer/shader_keys.bin
+/installer/pipelines.bin

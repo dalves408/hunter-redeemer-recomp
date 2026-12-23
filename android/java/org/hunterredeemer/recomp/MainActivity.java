@@ -15,6 +15,8 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.ByteBuffer;
+import java.nio.file.Files;
+import java.util.Arrays;
 import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLSurface;
 
@@ -48,6 +50,7 @@ public class MainActivity extends SDLActivity {
     @Override
     protected void onCreate(Bundle state) {
         copyAsset("shader_keys.bin");
+        copyAsset("pipelines.bin");
         super.onCreate(state);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         // without this Android paints the hidden navigation bar's place black over the game
@@ -100,7 +103,7 @@ public class MainActivity extends SDLActivity {
         try (InputStream in = getAssets().open(name)) {
             ByteArrayOutputStream all = new ByteArrayOutputStream();
             SetupActivity.copy(in, all, null);
-            if (to.length() == all.size()) return;
+            if (to.length() == all.size() && Arrays.equals(Files.readAllBytes(to.toPath()), all.toByteArray())) return;
             try (FileOutputStream out = new FileOutputStream(to)) {
                 all.writeTo(out);
             }

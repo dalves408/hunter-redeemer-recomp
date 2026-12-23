@@ -16,6 +16,11 @@
 // without a new release. A list from a build with another key layout is not kept. Players can
 // also download it from the release page and put it beside the exe as shader_keys_online.bin.
 //
+// Linux and Android also send and fetch the pipelines the game draws with (d3dvk::SharedPipelines: which two shaders go
+// together, the vertex layout and drawing states), which a phone's driver is slow to build: as posts of their own to
+// the same field, "HRPIPE01 <record size>" and "HRP1 <base64>" lines, and as pipelines.bin of the same release, kept as
+// pipelines_online.bin and built at the next start.
+//
 // Without a yes nothing is sent and nothing is fetched: the thread waits until the setting is on (the player may turn
 // it on in F1 during the run). The log's [SHADER-KEY] lines and shader_keys_local.bin are written either way, as
 // before: they stay on the PC unless the player sends a log themselves.
@@ -54,6 +59,12 @@
 #pragma comment(lib, "winhttp.lib")
 #endif
 
+#ifndef _WIN32
+namespace d3dvk {
+std::vector<std::string> SharedPipelines(size_t from, std::string* layout);  // posix/d3d11_vk.cpp, as SharedShaderKeys
+}
+#endif
+
 namespace shareshaders {
 
 namespace {
@@ -66,6 +77,9 @@ constexpr char kField[] = "entry.888787887";
 // the published key list
 constexpr char kKeysUrl[] =
     "https://github.com/dalves408/hunter-redeemer-recomp/releases/download/shader-keys/shader_keys.bin";
+
+constexpr char kPipesUrl[] =
+    "https://github.com/dalves408/hunter-redeemer-recomp/releases/download/shader-keys/pipelines.bin";
 
 constexpr size_t kPostChars = 30000;      // a Sheets cell holds 50,000
 constexpr int kFirstDelay = 20;           // seconds after the start: the keys from earlier runs
@@ -204,6 +218,46 @@ bool Get(const std::string& url, std::string& body) {
 }
 #endif
 
+// a published list into its file; false when it was there already, or cannot be written
+bool Keep(const std::filesystem::path& file, const std::string& body) {
+    std::string have;
+    if (FILE* f = _wfopen(file.c_str(), L"rb")) {
+        char buf[65536];
+        for (size_t n; (n = std::fread(buf, 1, sizeof(buf), f)) > 0;) have.append(buf, n);
+        std::fclose(f);
+    }
+    if (have == body) {
+        LOGR("shader list: %s is up to date (%zu bytes)", file.filename().string().c_str(), body.size());
+        return false;
+    }
+    std::filesystem::path tmp = file;
+    tmp += L".tmp";
+    FILE* f = _wfopen(tmp.c_str(), L"wb");
+    if (!f) return false;
+    bool ok = std::fwrite(body.data(), 1, body.size(), f) == body.size();
+    ok = std::fclose(f) == 0 && ok;
+    if (ok && MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING)) return true;
+    _wremove(tmp.c_str());
+    return false;
+}
+
+#ifndef _WIN32
+// the published pipelines, built at the next start
+void UpdatePipelines() {
+    std::string body, layout;
+    if (!Get(Env("XBE_PIPES_URL", kPipesUrl), body)) return;
+    d3dvk::SharedPipelines(~size_t(0), &layout);  // "HRPIPE01 <record size>"
+    uint32_t size = 0;
+    if (body.size() >= 12) std::memcpy(&size, body.data() + 8, 4);
+    if (body.compare(0, 8, layout, 0, 8) != 0 || std::to_string(size) != layout.substr(9)) {
+        LOGR("shader list: the published pipelines are for another build, not kept");
+        return;
+    }
+    if (Keep(app::ExeDir() / "pipelines_online.bin", body))
+        LOGR("shader list: new pipelines fetched (%zu bytes), built at the next start", body.size());
+}
+#endif
+
 // the published key list into shader_keys_online.bin when it is new and of this build's layout
 void UpdateKeys() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
@@ -222,27 +276,7 @@ void UpdateKeys() {
         LOGR("shader list: the published list is for another build, not kept");
         return;
     }
-    std::filesystem::path file = app::ExeDir() / "shader_keys_online.bin";
-    std::string have;
-    if (FILE* f = _wfopen(file.c_str(), L"rb")) {
-        char buf[65536];
-        for (size_t n; (n = std::fread(buf, 1, sizeof(buf), f)) > 0;) have.append(buf, n);
-        std::fclose(f);
-    }
-    if (have == body) {
-        LOGR("shader list: up to date (%zu bytes)", body.size());
-        return;
-    }
-    std::filesystem::path tmp = file;
-    tmp += L".tmp";
-    FILE* f = _wfopen(tmp.c_str(), L"wb");
-    if (!f) return;
-    bool ok = std::fwrite(body.data(), 1, body.size(), f) == body.size();
-    ok = std::fclose(f) == 0 && ok;
-    if (!ok || !MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        _wremove(tmp.c_str());
-        return;
-    }
+    if (!Keep(app::ExeDir() / "shader_keys_online.bin", body)) return;
     // its new shaders are built now, in the background (the startup build read the old list)
     for (int tries = 0;; tries++) {
         int n = gpu::BuildOnlineKeys();
@@ -294,41 +328,53 @@ void Run() {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
     std::unordered_set<uint64_t> sent = ReadSent();
     for (uint64_t h : Published()) sent.insert(h);  // the project has these already
-    size_t seen = 0;  // gpu::SharedShaderKeys read up to here
-    std::vector<std::pair<std::string, uint64_t>> pending;
+    struct Source {
+        std::vector<std::string> (*lines)(size_t from, std::string* layout);
+        const char* what;
+        size_t seen = 0;  // read up to here
+        std::string layout;
+        std::vector<std::pair<std::string, uint64_t>> pending;
+    };
+    std::vector<Source> sources;
+    sources.push_back({gpu::SharedShaderKeys, "shader"});
+#ifndef _WIN32
+    sources.push_back({d3dvk::SharedPipelines, "pipeline"});
+#endif
     int wait = kFirstDelay;
     for (;;) {
         std::this_thread::sleep_for(std::chrono::seconds(wait));
         wait = kEvery;
-        std::string layout;
-        for (std::string& line : gpu::SharedShaderKeys(seen, &layout)) {
-            seen++;
-            uint64_t h = Fnv(line);
-            if (sent.insert(h).second) pending.emplace_back(std::move(line), h);
-        }
-        if (pending.empty() || app::Get().share_shaders != 1) continue;
-        size_t done = 0;
-        while (done < pending.size()) {
-            std::string payload = layout;
-            std::vector<uint64_t> hashes;
-            size_t end = done;
-            while (end < pending.size() && (end == done || payload.size() + pending[end].first.size() < kPostChars)) {
-                payload += "\n" + pending[end].first;
-                hashes.push_back(pending[end].second);
-                end++;
+        for (Source& src : sources) {
+            for (std::string& line : src.lines(src.seen, &src.layout)) {
+                src.seen++;
+                uint64_t h = Fnv(line);
+                if (sent.insert(h).second) src.pending.emplace_back(std::move(line), h);
             }
-            DWORD status = Post(payload);
-            if (status != 200) {
-                LOGR("share: sending %zu new shader%s failed (HTTP %u), trying again later", pending.size() - done,
-                     pending.size() - done == 1 ? "" : "s", unsigned(status));
-                wait = kRetry;
-                break;
+            auto& pending = src.pending;
+            if (pending.empty() || app::Get().share_shaders != 1) continue;
+            size_t done = 0;
+            while (done < pending.size()) {
+                std::string payload = src.layout;
+                std::vector<uint64_t> hashes;
+                size_t end = done;
+                while (end < pending.size() && (end == done || payload.size() + pending[end].first.size() < kPostChars)) {
+                    payload += "\n" + pending[end].first;
+                    hashes.push_back(pending[end].second);
+                    end++;
+                }
+                DWORD status = Post(payload);
+                if (status != 200) {
+                    LOGR("share: sending %zu new %s%s failed (HTTP %u), trying again later", pending.size() - done,
+                         src.what, pending.size() - done == 1 ? "" : "s", unsigned(status));
+                    wait = kRetry;
+                    break;
+                }
+                MarkSent(hashes);
+                LOGR("share: sent %zu new %s%s", hashes.size(), src.what, hashes.size() == 1 ? "" : "s");
+                done = end;
             }
-            MarkSent(hashes);
-            LOGR("share: sent %zu new shader%s", hashes.size(), hashes.size() == 1 ? "" : "s");
-            done = end;
+            pending.erase(pending.begin(), pending.begin() + ptrdiff_t(done));
         }
-        pending.erase(pending.begin(), pending.begin() + ptrdiff_t(done));
     }
 }
 
@@ -349,6 +395,9 @@ void Start() {
         while (app::Get().share_shaders != 1) std::this_thread::sleep_for(std::chrono::seconds(2));
         LOGR("share: on; fetching the newest shader list, sending new shaders");
         UpdateKeys();
+#ifndef _WIN32
+        UpdatePipelines();
+#endif
         Run();
     }).detach();
 }

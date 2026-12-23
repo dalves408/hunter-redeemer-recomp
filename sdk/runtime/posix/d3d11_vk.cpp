@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -603,6 +604,7 @@ template <class I>
 struct Shader final : Child<I> {
     BlobHeader h{};
     VkShaderModule mod = VK_NULL_HANDLE;
+    uint64_t content = 0;  // HashWords of the code: the same in every run
     ~Shader() override {
         Lock lock(g_mu);
         Trash([m = mod] { vkDestroyShaderModule(g.dev, m, nullptr); });
@@ -1076,11 +1078,22 @@ VkRenderPass RenderPass(const PassKey& k) {
     return rp;
 }
 
+// Whether what is set now can be drawn in the pass that is open. Without a depth buffer one stays in the pass that has
+// one, unused: a phone's GPU writes the picture to memory and reads it back for every change of pass.
+bool InPass() {
+    if (!g_pass.on || g_pass.rtv != C.rtv) return false;
+    if (g_pass.dsv == C.dsv) return true;
+    if (C.dsv || !C.rtv) return false;
+    Resource& c = *static_cast<Rtv*>(C.rtv.Get())->res->vk;
+    Resource& d = *static_cast<Dsv*>(g_pass.dsv.Get())->res->vk;
+    return d.w >= c.w && d.h >= c.h;
+}
+
 bool BeginPass() {
     auto* c = static_cast<Rtv*>(C.rtv.Get());
     auto* d = static_cast<Dsv*>(C.dsv.Get());
     if (!c && !d) return false;
-    if (g_pass.on && g_pass.rtv == C.rtv && g_pass.dsv == C.dsv) return true;
+    if (InPass()) return true;
     EndPass();
     Resource* cr = c ? c->res->vk : nullptr;
     Resource* dr = d ? d->res->vk : nullptr;
@@ -1188,6 +1201,8 @@ VkBlendOp Bop(D3D11_BLEND_OP o) {
 std::filesystem::path CachePath() { return app::ExeDir() / "vulkan.cache"; }
 
 void SavePipelines() {
+    static std::mutex mu;
+    std::lock_guard lock(mu);
     size_t n = 0;
     if (vkGetPipelineCacheData(g.dev, g.pipe_cache, &n, nullptr) != VK_SUCCESS || !n) return;
     std::vector<uint8_t> d(n);
@@ -1201,14 +1216,94 @@ void SavePipelines() {
     ok = !std::fclose(f) && ok;
     std::error_code ec;
     if (ok) std::filesystem::rename(tmp, path, ec);
-    g_pipes_saved = g_pipes.size();
 }
 
-VkPipeline MakePipeline(const PipeKey& k) {
-    auto* vs = static_cast<Vs*>(C.vs.Get());
-    auto* gs = static_cast<Gs*>(C.gs.Get());
-    auto* ps = static_cast<Ps*>(C.ps.Get());
-    auto* il = static_cast<Layout*>(C.il.Get());
+// Everything a pipeline is made of, in values that mean the same in every run. Drivers take up to 30 ms for one, so the
+// ones used are kept in pipelines_local.bin and made ahead at the next start, with those the app comes with
+// (pipelines.bin) and the project's newest list (pipelines_online.bin). scripts/merge_pipelines.py has the same layout.
+struct PipeRecord {
+    uint64_t vs, gs, ps;  // Shader::content, 0 none
+    VkVertexInputAttributeDescription attrs[16];
+    uint32_t nattrs, slots;
+    VkPipelineColorBlendAttachmentState blend;
+    uint32_t color, depth;  // VkFormat; the depth format is this GPU's own when made ahead
+    VkStencilOpState front, back;
+    uint16_t stride[16];
+    uint8_t ztest, zwrite, zfunc, stencil;
+    uint8_t topology, fill, cull, ccw, clip, bias, pad[6];
+    bool operator==(const PipeRecord& o) const { return !std::memcmp(this, &o, sizeof(*this)); }
+};
+static_assert(sizeof(PipeRecord) % 8 == 0 && std::is_trivially_copyable_v<PipeRecord>);
+constexpr char kPipesMagic[8] = {'H', 'R', 'P', 'I', 'P', 'E', '0', '1'};
+constexpr size_t kPipesMost = 4096;
+
+std::mutex g_ahead_mu;  // the three below; taken after g_mu, never before it
+std::unordered_map<PipeRecord, VkPipeline, Hasher<PipeRecord>> g_ahead;  // null: not made ahead (yet)
+std::vector<PipeRecord> g_ahead_list;  // in the order first used
+FILE* g_pipes_out = nullptr;
+std::vector<std::string> g_pipes_share;  // those neither list has, for gpu::SharedPipelines
+
+// Whether a driver can be given this: the lists hold what players sent, and a driver need not survive nonsense.
+bool Plausible(const PipeRecord& r) {
+    auto usable = [](uint32_t f, bool vertex, bool blend) {
+        if (!f || f > VK_FORMAT_D32_SFLOAT_S8_UINT) return false;
+        VkFormatProperties p;
+        vkGetPhysicalDeviceFormatProperties(g.phys, VkFormat(f), &p);
+        if (vertex) return (p.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT) != 0;
+        VkFormatFeatureFlags need = VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
+        if (blend) need |= VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT;
+        return (p.optimalTilingFeatures & need) == need;
+    };
+    if (!r.vs || r.nattrs > 16 || r.slots >> 16 || (!r.color && !r.depth)) return false;
+    for (uint32_t i = 0; i < r.nattrs; i++) {
+        const auto& a = r.attrs[i];
+        if (a.location >= g.props.limits.maxVertexInputAttributes || a.binding >= 16 || !(r.slots >> a.binding & 1) ||
+            a.offset >= 2048 || !usable(a.format, true, false))
+            return false;
+        for (uint32_t j = 0; j < i; j++)
+            if (r.attrs[j].location == a.location) return false;
+    }
+    for (uint16_t n : r.stride)
+        if (n > 2048) return false;
+    const auto& b = r.blend;
+    for (uint32_t f : {b.srcColorBlendFactor, b.dstColorBlendFactor, b.srcAlphaBlendFactor, b.dstAlphaBlendFactor})
+        if (f > VK_BLEND_FACTOR_SRC_ALPHA_SATURATE) return false;
+    if (b.blendEnable > 1 || b.colorBlendOp > VK_BLEND_OP_MAX || b.alphaBlendOp > VK_BLEND_OP_MAX || b.colorWriteMask > 15)
+        return false;
+    if (r.color && !usable(r.color, false, b.blendEnable)) return false;
+    for (const VkStencilOpState* s : {&r.front, &r.back})
+        if (s->failOp > 7 || s->passOp > 7 || s->depthFailOp > 7 || s->compareOp > 7) return false;
+    return r.ztest <= 1 && r.zwrite <= 1 && r.zfunc <= 7 && r.stencil <= 1 && r.topology >= 1 && r.topology <= 5 &&
+           (r.fill == D3D11_FILL_WIREFRAME || r.fill == D3D11_FILL_SOLID) && r.cull >= 1 && r.cull <= 3 && r.ccw <= 1 &&
+           r.clip <= 1 && r.bias <= 1;
+}
+
+// "HRP1 <base64>": the record with each run of zeros as a zero and their count. Of the depth format, which GPUs differ
+// in, only that there is one.
+std::string PipeLine(PipeRecord r) {
+    if (r.depth) r.depth = 1;
+    auto* p = reinterpret_cast<const uint8_t*>(&r);
+    std::vector<uint8_t> z;
+    for (size_t i = 0; i < sizeof(r);) {
+        z.push_back(p[i]);
+        if (p[i++]) continue;
+        uint8_t n = 1;
+        while (i < sizeof(r) && !p[i] && n < 255) i++, n++;
+        z.push_back(n);
+    }
+    static const char b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string o = "HRP1 ";
+    for (size_t i = 0; i < z.size(); i += 3) {
+        uint32_t v = uint32_t(z[i]) << 16 | (i + 1 < z.size() ? uint32_t(z[i + 1]) << 8 : 0) | (i + 2 < z.size() ? z[i + 2] : 0);
+        o += b64[v >> 18 & 63];
+        o += b64[v >> 12 & 63];
+        o += i + 1 < z.size() ? b64[v >> 6 & 63] : '=';
+        o += i + 2 < z.size() ? b64[v & 63] : '=';
+    }
+    return o;
+}
+
+VkPipeline MakePipeline(const PipeRecord& k, VkShaderModule vs, VkShaderModule gs, VkShaderModule ps) {
     VkPipelineShaderStageCreateInfo st[3]{};
     uint32_t nst = 0;
     auto stage = [&](VkShaderStageFlagBits s, VkShaderModule m) {
@@ -1217,22 +1312,20 @@ VkPipeline MakePipeline(const PipeKey& k) {
         st[nst].module = m;
         st[nst++].pName = "main";
     };
-    stage(VK_SHADER_STAGE_VERTEX_BIT, vs->mod);
-    if (gs) stage(VK_SHADER_STAGE_GEOMETRY_BIT, gs->mod);
-    if (ps) stage(VK_SHADER_STAGE_FRAGMENT_BIT, ps->mod);
+    stage(VK_SHADER_STAGE_VERTEX_BIT, vs);
+    if (gs) stage(VK_SHADER_STAGE_GEOMETRY_BIT, gs);
+    if (ps) stage(VK_SHADER_STAGE_FRAGMENT_BIT, ps);
 
     bool corners = PointsAsQuads(D3D11_PRIMITIVE_TOPOLOGY(k.topology));
     VkVertexInputBindingDescription vb[16];
     VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
-    if (il) {
-        for (uint32_t i = 0; i < 16; i++)
-            if (il->slots >> i & 1)
-                vb[vi.vertexBindingDescriptionCount++] = {i, k.stride[i], corners ? VK_VERTEX_INPUT_RATE_INSTANCE
-                                                                                  : VK_VERTEX_INPUT_RATE_VERTEX};
-        vi.pVertexBindingDescriptions = vb;
-        vi.vertexAttributeDescriptionCount = uint32_t(il->attrs.size());
-        vi.pVertexAttributeDescriptions = il->attrs.data();
-    }
+    for (uint32_t i = 0; i < 16; i++)
+        if (k.slots >> i & 1)
+            vb[vi.vertexBindingDescriptionCount++] = {i, k.stride[i], corners ? VK_VERTEX_INPUT_RATE_INSTANCE
+                                                                              : VK_VERTEX_INPUT_RATE_VERTEX};
+    vi.pVertexBindingDescriptions = vb;
+    vi.vertexAttributeDescriptionCount = k.nattrs;
+    vi.pVertexAttributeDescriptions = k.attrs;
     VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     ia.topology = corners ? VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP : VkPrimitiveTopology(k.topology - 1);  // the same order
     ia.primitiveRestartEnable = k.topology == D3D_PRIMITIVE_TOPOLOGY_LINESTRIP || k.topology == D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP;
@@ -1248,27 +1341,17 @@ VkPipeline MakePipeline(const PipeKey& k) {
     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
     VkPipelineDepthStencilStateCreateInfo ds{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    D3D11_DEPTH_STENCIL_DESC dd{TRUE, D3D11_DEPTH_WRITE_MASK_ALL, D3D11_COMPARISON_LESS, FALSE, 255, 255, {}, {}};
-    if (C.dss) dd = static_cast<DepthObj*>(C.dss.Get())->d;
     if (k.depth) {
-        ds.depthTestEnable = dd.DepthEnable;
-        ds.depthWriteEnable = dd.DepthEnable && dd.DepthWriteMask;
-        ds.depthCompareOp = Cmp(dd.DepthFunc);
-        ds.stencilTestEnable = dd.StencilEnable;
-        auto face = [&](const D3D11_DEPTH_STENCILOP_DESC& o) {
-            return VkStencilOpState{Sop(o.StencilFailOp), Sop(o.StencilPassOp), Sop(o.StencilDepthFailOp), Cmp(o.StencilFunc),
-                                    dd.StencilReadMask, dd.StencilWriteMask, 0};
-        };
-        ds.front = face(dd.FrontFace);
-        ds.back = face(dd.BackFace);
+        ds.depthTestEnable = k.ztest;
+        ds.depthWriteEnable = k.zwrite;
+        ds.depthCompareOp = VkCompareOp(k.zfunc);
+        ds.stencilTestEnable = k.stencil;
+        ds.front = k.front;
+        ds.back = k.back;
     }
-    VkPipelineColorBlendAttachmentState ba{};
-    ba.colorWriteMask = 15;
-    if (C.bs) ba = static_cast<BlendObj*>(C.bs.Get())->s;
-    if (!ps) ba.colorWriteMask = 0;
     VkPipelineColorBlendStateCreateInfo cb{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     cb.attachmentCount = k.color ? 1 : 0;
-    cb.pAttachments = &ba;
+    cb.pAttachments = &k.blend;
     const VkDynamicState dyn[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
                                   VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_DEPTH_BIAS};
     VkPipelineDynamicStateCreateInfo dy{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
@@ -1287,9 +1370,79 @@ VkPipeline MakePipeline(const PipeKey& k) {
     ci.pColorBlendState = &cb;
     ci.pDynamicState = &dy;
     ci.layout = g.pipe_layout;
-    ci.renderPass = RenderPass(pk);
+    {
+        Lock lock(g_mu);  // the table of passes; the game's thread has it already
+        ci.renderPass = RenderPass(pk);
+    }
     VkPipeline p = VK_NULL_HANDLE;
     Check(vkCreateGraphicsPipelines(g.dev, g.pipe_cache, 1, &ci, nullptr, &p), "vkCreateGraphicsPipelines");
+    return p;
+}
+
+// the pipeline of what is set now: made ahead, or made here
+VkPipeline FindPipeline(const PipeKey& k) {
+    auto* vs = static_cast<Vs*>(C.vs.Get());
+    auto* gs = static_cast<Gs*>(C.gs.Get());
+    auto* ps = static_cast<Ps*>(C.ps.Get());
+    PipeRecord r;
+    std::memset(&r, 0, sizeof(r));
+    r.vs = vs->content;
+    r.gs = gs ? gs->content : 0;
+    r.ps = ps ? ps->content : 0;
+    if (auto* il = static_cast<Layout*>(C.il.Get())) {
+        r.nattrs = uint32_t(std::min<size_t>(il->attrs.size(), 16));
+        std::copy_n(il->attrs.begin(), r.nattrs, r.attrs);
+        r.slots = il->slots;
+    }
+    std::memcpy(r.stride, k.stride, sizeof(r.stride));
+    r.blend.colorWriteMask = 15;
+    if (C.bs) r.blend = static_cast<BlendObj*>(C.bs.Get())->s;
+    if (!ps) r.blend.colorWriteMask = 0;
+    r.color = k.color;
+    r.depth = k.depth;
+    if (k.depth && !C.dsv) {
+        r.zfunc = VK_COMPARE_OP_ALWAYS;
+    } else if (k.depth) {
+        D3D11_DEPTH_STENCIL_DESC dd{TRUE, D3D11_DEPTH_WRITE_MASK_ALL, D3D11_COMPARISON_LESS, FALSE, 255, 255, {}, {}};
+        if (C.dss) dd = static_cast<DepthObj*>(C.dss.Get())->d;
+        r.ztest = dd.DepthEnable != 0;
+        r.zwrite = dd.DepthEnable && dd.DepthWriteMask;
+        r.zfunc = uint8_t(Cmp(dd.DepthFunc));
+        r.stencil = dd.StencilEnable != 0;
+        auto face = [&](const D3D11_DEPTH_STENCILOP_DESC& o) {
+            return VkStencilOpState{Sop(o.StencilFailOp), Sop(o.StencilPassOp), Sop(o.StencilDepthFailOp), Cmp(o.StencilFunc),
+                                    dd.StencilReadMask, dd.StencilWriteMask, 0};
+        };
+        r.front = face(dd.FrontFace);
+        r.back = face(dd.BackFace);
+    }
+    r.topology = k.topology;
+    r.fill = k.fill;
+    r.cull = k.cull;
+    r.ccw = k.ccw;
+    r.clip = k.clip;
+    r.bias = k.bias;
+    {
+        std::lock_guard lock(g_ahead_mu);
+        auto it = g_ahead.find(r);
+        if (it != g_ahead.end()) {
+            // MakePipeline takes g_mu for a moment, which this thread has: what is only begun is made here instead
+            if (it->second) return it->second;
+        } else {
+            g_ahead.emplace(r, VkPipeline(VK_NULL_HANDLE));
+            if (g_pipes_out && g_ahead.size() <= kPipesMost) {
+                g_pipes_share.push_back(PipeLine(r));
+                std::fwrite(&r, sizeof(r), 1, g_pipes_out);
+                std::fflush(g_pipes_out);
+            }
+        }
+    }
+    static const bool perf = std::getenv("XBE_PERF") != nullptr;
+    auto t0 = std::chrono::steady_clock::now();
+    VkPipeline p = MakePipeline(r, vs->mod, gs ? gs->mod : VK_NULL_HANDLE, ps ? ps->mod : VK_NULL_HANDLE);
+    if (perf)
+        LOGR("vulkan: a pipeline made while drawing, %.1f ms",
+             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     return p;
 }
 
@@ -1305,6 +1458,9 @@ VkPipeline Pipeline() {
     if (C.dsv) {
         k.depth = static_cast<Dsv*>(C.dsv.Get())->res->vk->fmt;
         k.ds = id(static_cast<DepthObj*>(C.dss.Get()));
+    } else if (InPass() && g_pass.dsv) {
+        k.depth = static_cast<Dsv*>(g_pass.dsv.Get())->res->vk->fmt;
+        k.ds = ~0ull;  // no test, no write
     }
     if (auto* il = static_cast<Layout*>(C.il.Get())) {
         k.layout = il->content;
@@ -1326,7 +1482,7 @@ VkPipeline Pipeline() {
     static VkPipeline last_pipe = VK_NULL_HANDLE;
     if (last_pipe && k == last) return last_pipe;
     auto it = g_pipes.find(k);
-    if (it == g_pipes.end()) it = g_pipes.emplace(k, MakePipeline(k)).first;
+    if (it == g_pipes.end()) it = g_pipes.emplace(k, FindPipeline(k)).first;
     last = k;
     last_pipe = it->second;
     return it->second;
@@ -1992,6 +2148,7 @@ struct Device final : Com<ID3D11Device> {
         ComPtr<S> s;
         s.Attach(new S);
         s->h = h;
+        s->content = HashWords(code, n);
         VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
         ci.codeSize = words.size() * 4;
         ci.pCode = words.data();
@@ -2692,7 +2849,10 @@ struct Swap final : Com<IDXGISwapChain1> {
             WaitSerial(shown.front());
             shown.pop_front();
         }
-        if (g_pipes.size() >= g_pipes_saved + 64) SavePipelines();
+        if (g_pipes.size() >= g_pipes_saved + 64) {
+            g_pipes_saved = g_pipes.size();
+            std::thread(SavePipelines).detach();  // megabytes, which the game does not wait for
+        }
         return S_OK;
     }
 };
@@ -3035,6 +3195,125 @@ bool MenuTick() {
     if (g_menu_unseen) ShowAgain();
     return g_menu_unseen;
 }
+std::vector<std::string> SharedPipelines(size_t from, std::string* layout) {
+    if (layout) *layout = std::string(kPipesMagic, 8) + " " + std::to_string(sizeof(PipeRecord));
+    std::lock_guard lock(g_ahead_mu);
+    if (from >= g_pipes_share.size()) return {};
+    return {g_pipes_share.begin() + ptrdiff_t(from), g_pipes_share.end()};
+}
+// The pipelines of earlier runs, made ahead (gpu/d3d11.cpp calls both once the device is there): first the shaders they
+// need, by HashWords of the code, then the pipelines from those.
+uint64_t ShaderContent(const void* code, size_t n) { return HashWords(code, n); }
+std::vector<uint64_t> PipelineShaders() {
+    std::lock_guard lock(g_ahead_mu);
+    auto drawn = g_ahead;  // already, before the lists were read
+    std::vector<PipeRecord> mine;
+    auto read = [&](const char* name, bool own) {
+        FILE* f = std::fopen((app::ExeDir() / name).c_str(), "rb");
+        if (!f) return size_t(0);
+        char magic[8];
+        uint32_t size = 0;
+        size_t n = 0;
+        if (std::fread(magic, 8, 1, f) == 1 && !std::memcmp(magic, kPipesMagic, 8) && std::fread(&size, 4, 1, f) == 1 &&
+            size == sizeof(PipeRecord)) {
+            n = 1;
+            for (PipeRecord r; n <= kPipesMost && std::fread(&r, sizeof(r), 1, f) == 1; n++) {
+                if (r.depth) r.depth = g.depth_format;
+                if (!Plausible(r)) continue;
+                drawn.erase(r);
+                if (!g_ahead.try_emplace(r).second) continue;
+                g_ahead_list.push_back(r);
+                if (own) mine.push_back(r);
+            }
+        }
+        std::fclose(f);
+        return n;
+    };
+    read("pipelines.bin", false);
+    read("pipelines_online.bin", false);
+    size_t n = read("pipelines_local.bin", true);
+    bool fresh = !n || n > kPipesMost;
+    g_pipes_out = std::fopen((app::ExeDir() / "pipelines_local.bin").c_str(), fresh ? "wb" : "ab");
+    if (g_pipes_out && fresh) {
+        uint32_t size = sizeof(PipeRecord);
+        std::fwrite(kPipesMagic, 8, 1, g_pipes_out);
+        std::fwrite(&size, 4, 1, g_pipes_out);
+    }
+    for (auto& e : drawn) {
+        if (g_pipes_out) std::fwrite(&e.first, sizeof(PipeRecord), 1, g_pipes_out);
+        mine.push_back(e.first);
+    }
+    if (g_pipes_out) std::fflush(g_pipes_out);
+    for (const PipeRecord& r : mine) g_pipes_share.push_back(PipeLine(r));
+    std::vector<uint64_t> need;
+    for (const PipeRecord& r : g_ahead_list)
+        for (uint64_t h : {r.vs, r.gs, r.ps})
+            if (h) need.push_back(h);
+    return need;
+}
+void MakePipelinesAhead(std::unordered_map<uint64_t, std::vector<uint8_t>> codes) {
+    auto t0 = std::chrono::steady_clock::now();
+    struct Mod {
+        VkShaderModule m = VK_NULL_HANDLE;
+        BlobHeader h{};
+    };
+    std::unordered_map<uint64_t, Mod> mods;
+    for (auto& [h, code] : codes) {
+        BlobHeader b;
+        if (code.size() < sizeof(b)) continue;
+        std::memcpy(&b, code.data(), sizeof(b));
+        if (b.magic != kBlobMagic || b.version != kBlobVersion || code.size() < sizeof(b) + size_t(b.words) * 4) continue;
+        std::vector<uint32_t> words(b.words);
+        std::memcpy(words.data(), code.data() + sizeof(b), size_t(b.words) * 4);
+        VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+        ci.codeSize = words.size() * 4;
+        ci.pCode = words.data();
+        VkShaderModule m = VK_NULL_HANDLE;
+        if (vkCreateShaderModule(g.dev, &ci, nullptr, &m) == VK_SUCCESS) mods[h] = {m, b};
+    }
+    codes.clear();
+    std::atomic<size_t> next{0}, made{0};
+    size_t n;
+    {
+        std::lock_guard lock(g_ahead_mu);
+        n = g_ahead_list.size();
+    }
+    auto work = [&] {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
+        for (size_t i; (i = next++) < n;) {
+            PipeRecord r;
+            {
+                std::lock_guard lock(g_ahead_mu);
+                r = g_ahead_list[i];
+            }
+            auto mod = [&](uint64_t h, uint32_t stage) -> const Mod* {
+                auto it = mods.find(h);
+                return it == mods.end() || it->second.h.stage != stage ? nullptr : &it->second;
+            };
+            const Mod *vs = mod(r.vs, kStageVertex), *gs = mod(r.gs, kStageGeometry), *ps = mod(r.ps, kStagePixel);
+            if (!vs || (r.gs && !gs) || (r.ps && !ps)) continue;  // of another version of the shaders
+            bool fed = true;  // everything the vertex shader reads is there
+            for (uint32_t j = 0; j < vs->h.ninputs && j < 16; j++) {
+                bool any = false;
+                for (uint32_t a = 0; a < r.nattrs; a++) any |= r.attrs[a].location == vs->h.inputs[j].location;
+                fed &= any;
+            }
+            if (!fed) continue;
+            VkPipeline p = MakePipeline(r, vs->m, gs ? gs->m : VK_NULL_HANDLE, ps ? ps->m : VK_NULL_HANDLE);
+            if (!p) continue;
+            made++;
+            std::lock_guard lock(g_ahead_mu);
+            g_ahead[r] = p;
+        }
+    };
+    std::thread second(work);
+    work();
+    second.join();
+    for (auto& e : mods) vkDestroyShaderModule(g.dev, e.second.m, nullptr);
+    LOGR("vulkan: %zu of %zu pipelines made ahead in %.1f s", made.load(), n,
+         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+    if (made) SavePipelines();
+}
 bool HasGeometryShaders() { return g.feat.geometryShader; }
 struct HoldContext {  // declared by gpu/d3d11.cpp
     HoldContext();
@@ -3047,7 +3326,10 @@ void Background(bool on) {
     g_background = on;
     Lock k(g_mu);
     if (on && g_swap) g_swap->Leave();
-    if (on && g_pipes.size() > g_pipes_saved) SavePipelines();  // the system may end the app from here without a word
+    if (on && g_pipes.size() > g_pipes_saved) {
+        g_pipes_saved = g_pipes.size();
+        SavePipelines();
+    }  // the system may end the app from here without a word
 }
 // before the game starts (an online game connects first): Wayland shows no window that nothing was drawn to
 void ShowEarly(SDL_Window* window) {
