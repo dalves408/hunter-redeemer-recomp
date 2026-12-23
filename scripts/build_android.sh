@@ -5,6 +5,7 @@
 # platforms/android-34 and build-tools/34.0.0, a JDK, cmake 3.25+ and ninja. HR_BUILD is the build folder,
 # HR_CMAKE_ARGS goes to cmake (FETCHCONTENT_SOURCE_DIR_*), HR_KEYSTORE signs (made when it is missing; phones update
 # the app only from the same one: keep it), with its password in HR_KEYSTORE_PASS. ABIS lists the processors.
+# HR_PROFILE: android/game.profdata, or "record" for a build that records one (docs/LINUX_ANDROID.md), or empty.
 set -e
 SRC=$(cd "$(dirname "$0")/.." && pwd)
 NDK=${ANDROID_NDK:-/opt/android-ndk-r27c}
@@ -23,7 +24,8 @@ mkdir -p "$O/stage" "$O/classes" "$O/gen"
 for abi in ${ABIS:-arm64-v8a}; do
     cmake -S "$SRC" -B "$O/$abi" -G Ninja -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" -DANDROID_ABI=$abi \
-        -DANDROID_PLATFORM=android-30 -DANDROID_STL=c++_static $HR_CMAKE_ARGS > "$O/$abi.configure.txt" \
+        -DANDROID_PLATFORM=android-30 -DANDROID_STL=c++_static \
+        -DXBE_PROFILE="${HR_PROFILE-$SRC/android/game.profdata}" $HR_CMAKE_ARGS > "$O/$abi.configure.txt" \
         || { tail -30 "$O/$abi.configure.txt"; exit 1; }
     cmake --build "$O/$abi" --target HunterRedeemer --parallel ${JOBS:-$(nproc)}
     mkdir -p "$O/stage/lib/$abi"

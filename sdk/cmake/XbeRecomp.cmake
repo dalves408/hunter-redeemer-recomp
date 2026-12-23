@@ -167,6 +167,21 @@ function(add_xbe_image target xbe config partitions game_dir)
                 "-DTESTING=$<BOOL:${HR_TESTING}>" -P ${XBE_SDK_DIR}/cmake/build_id.cmake
         VERBATIM)
 
+    # Which code runs, recorded on a device, lays the program out by use and optimizes what is hot (docs/LINUX_ANDROID.md):
+    # "record" makes the build that records, a .profdata file is used, empty is neither. Results stay the same.
+    set(XBE_PROFILE "" CACHE STRING "clang profile: empty, record or a .profdata file")
+    set(profile_compile "")
+    if(XBE_PROFILE STREQUAL "record")
+        set(profile_compile -fprofile-generate)
+        set(profile_define XBE_PROFILE_RECORD)
+    elseif(XBE_PROFILE)
+        # pgso=false: what the recording did not reach (later levels) is not made small and slow
+        set(profile_compile -fprofile-use=${XBE_PROFILE} "SHELL:-mllvm -pgso=false" -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date
+            -Wno-backend-plugin)
+        set_property(SOURCE ${GEN_SOURCES} APPEND PROPERTY OBJECT_DEPENDS ${XBE_PROFILE})
+    endif()
+    target_compile_options(${target}_code PRIVATE ${profile_compile})
+
     if(ANDROID)
         add_library(${target} SHARED)  # libmain.so, which SDL's activity loads
         set_target_properties(${target} PROPERTIES OUTPUT_NAME main)
@@ -184,7 +199,9 @@ function(add_xbe_image target xbe config partitions game_dir)
     add_dependencies(${target} recompile_${target} ${target}_build_id)
     target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${XBE_SDK_DIR}/runtime ${GEN})
     target_include_directories(${target} SYSTEM PRIVATE ${imgui_SOURCE_DIR} ${CMAKE_BINARY_DIR}/generated ${XBE_SDK_DIR}/external)
-    target_compile_options(${target} PRIVATE -fno-strict-aliasing -ffp-contract=off)
+    target_compile_options(${target} PRIVATE -fno-strict-aliasing -ffp-contract=off ${profile_compile})
+    target_compile_definitions(${target} PRIVATE ${profile_define})
+    target_link_options(${target} PRIVATE ${profile_compile})
     target_compile_definitions(${target} PRIVATE XBE_STATIC_GAME_CODE)
     if(NOT WIN32)
         target_compile_definitions(${target} PRIVATE VK_NO_PROTOTYPES ENABLE_HLSL

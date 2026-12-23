@@ -768,7 +768,23 @@ void ImGui_ImplWin32_NewFrame() {
     g_imgui_time = now;
 }
 
+#ifdef XBE_PROFILE_RECORD
+extern "C" int __llvm_profile_write_file(void);
+extern "C" void __llvm_profile_set_filename(const char*);
+#endif
+
 int main(int argc, char** argv) {
+#ifdef XBE_PROFILE_RECORD
+    // Android ends apps without a word: what ran is written while it runs
+    static std::string profile = (app::ExeDir() / "game.profraw").string();
+    __llvm_profile_set_filename(profile.c_str());
+    std::thread([] {
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::seconds(20));
+            __llvm_profile_write_file();
+        }
+    }).detach();
+#endif
     app::g_args.assign(argv + 1, argv + argc);
 #ifdef __ANDROID__
     std::erase_if(app::g_args, [](const std::string& a) {  // app::Restart's

@@ -344,6 +344,42 @@ uint64_t MemSig(uint32_t data, uint32_t total) {
     return sig;
 }
 
+// Bytes looked at every frame that hold still for a long time: from then on an eighth of them is read each time and all
+// of them each eighth. Reading them all, megabytes a frame, is most of what a phone's memory would do. A write that
+// misses the eighth shows at most seven frames late. Not on Windows, where it costs nothing that counts.
+struct Watch {
+    uint64_t few = 0;
+    uint32_t still = 0;  // whole looks in a row without a change
+
+    static constexpr uint32_t kLeast = 1024;  // fewer bytes are read whole
+    static constexpr uint32_t kSettled = 60;
+    static constexpr uint32_t kWhole = 8;
+
+    static uint64_t Few(const uint8_t* p, uint32_t n, uint64_t h) {
+        if (n < 64) return SigHash(p, n, h);
+        for (uint32_t i = 0; i + 64 <= n; i += 512) h = Line(p + i, h);
+        return Line(p + n - 64, h);
+    }
+    static uint64_t Line(const uint8_t* p, uint64_t h) {
+        uint64_t w[8];
+        std::memcpy(w, p, sizeof(w));
+        uint64_t a = h, b = std::rotl(h, 32);
+        for (int k = 0; k < 8; k += 2) {
+            a = (std::rotl(a, 23) ^ w[k]) * 0x9E3779B97F4A7C15ull;
+            b = (std::rotl(b, 23) ^ w[k + 1]) * 0xE7037ED1A0B428DBull;
+        }
+        return a ^ std::rotl(b, 29);
+    }
+    // no need to read it whole now; h is Few of everything watched
+    bool Skip(uint64_t h, uint64_t turn) {
+        bool same = h == few;
+        few = h;
+        if (!same) still = 0;
+        return still >= kSettled && turn % kWhole != 0;
+    }
+    void Whole(bool same) { still = same ? still + 1 : 0; }
+};
+
 // MemSig samples a big surface and misses small writes (XFONT text): after a Sync every byte is compared
 bool Changed(const Target& t) {
     if (t.drawn || t.read.empty()) return false;
@@ -377,6 +413,8 @@ struct Tex {
     uint64_t sig = 0;
     uint64_t frame = 0;
     uint64_t palette = 0;       // hash of the colours a P8 texture was decoded with
+    uint64_t epoch = 0;         // DirtyEpoch at the last look
+    Watch watch;
     uint8_t flags = 0;          // Extension::Decoded's
     const Tex* swap = nullptr;  // the texture pack's image drawn in its place
     uint64_t pack_key = 0;      // its pack image is still loading
@@ -759,6 +797,7 @@ private:
     Ring vring_;
     // vertices drawn again unchanged (Vertices): their bytes' hash and where in the kept ring they are
     struct KeptVertices {
+        Watch watch;
         uint64_t sig = 0;
         uint32_t ring = 0;  // kept_ring_ when they were written, 0: not kept
         uint32_t offset = 0;
@@ -2412,10 +2451,20 @@ ID3D11ShaderResourceView* D3D11Backend::BindGuestTexture(const State& s, int sta
         tx.frame = presents_ + 1;
         tx.palette = palette.hash;
         const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
-        uint64_t sig;
+        uint64_t sig = tx.sig;
         {
             PerfScope perf_sig{g_perf.sig};
-            sig = MemSig(d.data, total) ^ DirtyEpoch(d.data) ^ palette.hash;
+            uint64_t epoch = DirtyEpoch(d.data);
+            bool skip = false;
+#ifndef _WIN32
+            if (total >= Watch::kLeast && total <= kSigWholeMax)
+                skip = tx.watch.Skip(Watch::Few(p, total, palette.hash), presents_ + (d.data >> 12)) && same && epoch == tx.epoch;
+#endif
+            tx.epoch = epoch;
+            if (!skip) {
+                sig = MemSig(d.data, total) ^ epoch ^ palette.hash;
+                tx.watch.Whole(sig == tx.sig);
+            }
         }
         if (sig != tx.sig || !same) {
             PerfScope perf_up{g_perf.texup};
@@ -3365,11 +3414,24 @@ ID3D11Buffer* D3D11Backend::Vertices(const Assembled& a, uint32_t i, uint32_t& o
         // vertices that change every time (skinned on the CPU) are looked at only now and then
         if (kept.changes < kChanging || ++kept.skipped >= kLookAgain) {
             kept.skipped = 0;
+            uint32_t bytes = b.src ? b.bytes : 0;
+            for (uint32_t k = 0; !b.src && k < a.packed_from_count; k++) bytes += a.packed_from[k].bytes;
+            if (bytes >= Watch::kLeast) {
+                uint64_t few = key;
+                if (b.src) few = Watch::Few(b.src, b.bytes, few);
+                for (uint32_t k = 0; !b.src && k < a.packed_from_count; k++)
+                    few = Watch::Few(a.packed_from[k].src, a.packed_from[k].bytes, few);
+                if (kept.watch.Skip(few, presents_ + (key >> 20)) && kept.ring == kept_ring_) {
+                    offset = kept.offset;
+                    return kept_vertices_.buf.Get();
+                }
+            }
             uint64_t sig = key;
             if (b.src) sig = SigHash(b.src, b.bytes, sig);
             for (uint32_t k = 0; !b.src && k < a.packed_from_count; k++)
                 sig = SigHash(a.packed_from[k].src, a.packed_from[k].bytes, sig);
             bool same = kept.sig == sig;
+            kept.watch.Whole(same);
             if (same && kept.ring == kept_ring_) {
                 offset = kept.offset;
                 return kept_vertices_.buf.Get();
