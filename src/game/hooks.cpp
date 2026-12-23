@@ -21,6 +21,10 @@
 #include "core/log.h"
 #include "cpu/det_math.h"
 #include "xdk/hle.h"
+#ifndef _WIN32
+#include <strings.h>
+#define _stricmp strcasecmp
+#endif
 
 // --- widescreen (settings: widescreen) -------------------------------------------------------------------------------
 //

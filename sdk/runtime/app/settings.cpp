@@ -129,6 +129,7 @@ void LogSettings() {
         if (!line.empty()) LOGR("  %s", line.c_str());
 }
 
+#ifdef _WIN32  // elsewhere in posix/window.cpp
 Mode Desktop() {
     HMONITOR mon = MonitorFromWindow(static_cast<HWND>(Window()), MONITOR_DEFAULTTOPRIMARY);
     MONITORINFOEXW mi{};
@@ -139,6 +140,7 @@ Mode Desktop() {
         return {dm.dmPelsWidth, dm.dmPelsHeight};
     return {uint32_t(GetSystemMetrics(SM_CXSCREEN)), uint32_t(GetSystemMetrics(SM_CYSCREEN))};
 }
+#endif
 
 Mode Output() {
     const Settings& s = Get();
@@ -164,6 +166,9 @@ bool Widescreen() {
 // Output for every frame: the desktop mode lookup reads the registry, so it runs again only when the resolution
 // setting or the window's monitor changes
 Mode CachedOutput() {
+#ifndef _WIN32
+    return Output();  // the window's thread keeps the desktop's mode at hand
+#else
     struct Key {
         uint32_t width;
         uint32_t height;
@@ -181,6 +186,7 @@ Mode CachedOutput() {
         mode = Output();
     }
     return mode;
+#endif
 }
 
 float RenderScale(uint32_t guest_height) {

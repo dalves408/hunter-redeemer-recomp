@@ -21,8 +21,10 @@
 #endif
 #include <windows.h>
 #include <windowsx.h>
+#ifdef _WIN32
 #include <netfw.h>
 #include <shellapi.h>
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -48,9 +50,20 @@
 #include "gpu/backend.h"
 #include "hunter_ui.h"
 #include "phone_chat.h"
+#include "touch_pad.h"
 
+#ifdef _WIN32
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
+#endif
+
+#ifdef _WIN32
+#define EXIT_TO "Exit to Windows"
+#elif defined(__ANDROID__)
+#define EXIT_TO "Exit to the home screen"
+#else
+#define EXIT_TO "Exit to the desktop"
+#endif
 
 namespace testpad {
 void Pad(int port, input::Pad& p);  // src/common/test_pad.cpp
@@ -69,6 +82,16 @@ namespace hunter {
 extern float g_aim_assist;  // src/common/game_info.cpp
 }  // namespace hunter
 
+#ifdef __ANDROID__
+#define MENU_KEYS "Back"
+#define THIS_DEVICE "device"
+#define MENU_CLOSES "Back or B"
+#else
+#define MENU_KEYS "F1 / Esc"
+#define THIS_DEVICE "PC"
+#define MENU_CLOSES "F1, Esc or B"
+#endif
+
 namespace overlay {
 
 namespace {
@@ -81,6 +104,7 @@ constexpr UINT_PTR kNetTimer = 0x4E54;       // online play: the lobby, the scre
 
 // a row: a setting (hui::Item) or one of the menu's own actions
 constexpr int kClose = 100, kQuit = 101;
+constexpr int kTouch = 102, kTouchEdit = 103;  // Android, CONTROLS: the on-screen controls
 constexpr int kSlots = 10;  // the panel's height in rows, whichever tab is shown
 using hui::kControls;
 using hui::kPages;
@@ -101,6 +125,12 @@ std::vector<Entry> PageRows(int page) {
     std::vector<Entry> rows;
     int slot = 0;
     for (int item : hui::kPageItems[page]) rows.push_back({item, slot++});
+#ifdef __ANDROID__
+    if (page == kControls) {
+        rows.push_back({kTouch, slot++});
+        rows.push_back({kTouchEdit, slot++});
+    }
+#endif
     rows.push_back({kClose, kSlots - 2});  // Close menu and Quit game at the bottom of either tab
     rows.push_back({kQuit, kSlots - 1});
     return rows;
@@ -204,6 +234,7 @@ void Step(int item, int dir) {
     app::Save();
 }
 
+#ifdef _WIN32
 LRESULT CALLBACK MenuProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_NCHITTEST) return HTTRANSPARENT;
     if (m == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
@@ -219,6 +250,7 @@ LRESULT CALLBACK MenuProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     return DefWindowProcA(h, m, w, l);
 }
+#endif
 
 // a DIB the size of the game's client area, dimmed, for the layered window
 struct Canvas {
@@ -277,7 +309,7 @@ struct Canvas {
         static int n = 0;
         if (!dir || !*dir) return;
         char path[MAX_PATH];
-        std::snprintf(path, sizeof(path), "%s\\menu_%03d.bmp", dir, n++);
+        std::snprintf(path, sizeof(path), "%s/menu_%03d.bmp", dir, n++);
         FILE* f = std::fopen(path, "wb");
         if (!f) return;
         DWORD bytes = DWORD(cw) * ch * 4;
@@ -341,6 +373,7 @@ bool g_gone_opened = false;
 // its own packets
 enum Fw { kFwChecking, kFwNone, kFwAllowed, kFwBlocked, kFwOff, kFwFixing };
 std::atomic<int> g_fw{kFwChecking};
+#ifdef _WIN32
 std::wstring ExePath() {
     wchar_t p[MAX_PATH];
     GetModuleFileNameW(nullptr, p, MAX_PATH);
@@ -434,6 +467,10 @@ void FwFix() {
         FwCheck();
     }).detach();
 }
+#else
+void FwCheck() { g_fw = kFwOff; }  // no row for it: each system has its own
+void FwFix() {}
+#endif
 const char* FwText() {
     switch (g_fw.load()) {
     case kFwChecking: return "Checking ...";
@@ -454,6 +491,7 @@ void StartNetTimer() {
 
 std::string DefaultName() {
     const char* u = std::getenv("USERNAME");
+    if (!u || !*u) u = std::getenv("USER");
     return u && *u ? u : "Player";
 }
 
@@ -502,7 +540,9 @@ std::vector<Entry> OnlineRows() {
         r.push_back({kOPort, 3});
         r.push_back({kOMine, 4});
     }
+#ifdef _WIN32
     r.push_back({kOFirewall, 5});
+#endif
     if (join) {
         r.push_back({kOSearch, 6});
         r.push_back({kOOpen, 7});
@@ -534,7 +574,7 @@ void OnlineRow(int item, hui::Row& r) {
         return;
     case kOName: r.label = "Your name"; text(kOName, s.online_name, DefaultName().c_str()); return;
     case kOPlayers:
-        r.label = "Players on this PC";
+        r.label = "Players on this " THIS_DEVICE;
         r.value = s.online_players == 1 ? "1" : std::to_string(s.online_players) + "  (controllers 1 to " +
                                                     std::to_string(s.online_players) + ")";
         r.arrows = true;
@@ -582,7 +622,7 @@ void OnlineRow(int item, hui::Row& r) {
             netplay::Info ni = netplay::GetInfo();
             bool gone = i < int(ni.players.size()) && ni.players[i].gone;
             r.label = "P" + std::to_string(i + 1) + "   " + seats[i].name;
-            r.value = seats[i].you ? "this PC" : gone ? "left" : std::to_string(seats[i].rtt) + " ms";
+            r.value = seats[i].you ? "this " THIS_DEVICE : gone ? "left" : std::to_string(seats[i].rtt) + " ms";
             r.disabled = gone;
             return;
         }
@@ -1159,10 +1199,17 @@ void DrawSettings() {
         r.selected = i == g_sel;
         if (item == kClose) {
             r.label = "Close menu";
-            r.value = "F1 / Esc";
+            r.value = MENU_KEYS;
         } else if (item == kQuit) {
             r.label = "Quit game";
-            r.value = g_armed ? "Press again to quit" : "Exit to Windows";
+            r.value = g_armed ? "Press again to quit" : EXIT_TO;
+        } else if (item == kTouch) {
+            r.label = "On-screen controls";
+            r.value = touchpad::g_on ? "On" : "Off";
+            r.arrows = true;
+        } else if (item == kTouchEdit) {
+            r.label = "Customize on-screen controls";
+            r.value = "Move, size and choose";
         } else if (item >= kORole) {
             OnlineRow(item, r);
         } else {
@@ -1193,13 +1240,13 @@ void DrawSettings() {
         p.hint = OnlineHint();
         p.hint_alert = g_edit || !g_online_note.empty() || g_fw == kFwBlocked;
     } else if (g_page == kControls) {
-        p.keys_slot = int(hui::kPageItems[hui::kControls].size());  // under the settings rows
+        p.keys_slot = int(rows.size()) - 2;  // under the settings rows, Close and Quit apart
         p.keys_on = u.keyboard;
         p.hint = "Gamepads work as they are plugged in; Back + Start opens this menu. Tab or the triggers switch tabs. "
-                 "F1, Esc or B closes.";
+                 "" MENU_CLOSES " closes.";
     } else {
         p.hint = "Up/Down choose, Left/Right change, Tab or the triggers switch tabs. Changes apply at once and are "
-                 "saved. F1, Esc or B closes.";
+                 "saved. " MENU_CLOSES " closes.";
     }
     // a row is 6% of the window's height, as long as the panel fits
     int unit = std::max(c.ch * 6 / 100, 20);
@@ -1218,6 +1265,12 @@ void DrawSettings() {
         int b = 0;
         for (int i = 0; i < int(rows.size()) && b < int(p.buttons.size()); i++)
             if (rows[i].slot < 0) g_hits.buttons.push_back({i, p.buttons[b++].rect});
+        for (int i = 0; i < int(rows.size()); i++) {
+            if (rows[i].item != kOMessage) continue;
+            hui::Row r;
+            r.rect = p.chat_input;
+            g_hits.rows.push_back({i, r});
+        }
     } else {
         for (int i = 0; i < int(p.rows.size()) && i < int(rows.size()); i++) g_hits.rows.push_back({i, p.rows[i]});
     }
@@ -1259,6 +1312,9 @@ void Quit() {
 bool MakeWindow() {
     if (!g_game) return false;
     if (!g_win) {
+#ifndef _WIN32
+        g_win = CreateMenuWindow();
+#else
         WNDCLASSA wc{};
         wc.lpfnWndProc = MenuProc;
         wc.hInstance = GetModuleHandleA(nullptr);
@@ -1267,6 +1323,7 @@ bool MakeWindow() {
         RegisterClassA(&wc);
         g_win = CreateWindowExA(WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
                                 wc.lpszClassName, "", WS_POPUP, 0, 0, 1, 1, g_game, nullptr, wc.hInstance, nullptr);
+#endif
         if (!g_win) return false;
     }
     return true;
@@ -1424,6 +1481,17 @@ void Change(int row, int dir) {
         g_armed = false;
         OnlineAct(i, dir);
         if (!g_active) return;
+    } else if (i == kTouch) {
+        touchpad::g_on = !touchpad::g_on;
+        app::Save();
+        g_armed = false;
+    } else if (i == kTouchEdit) {
+        g_armed = false;
+        if (!dir) {  // the game stays held, the menu gives its place to the editor until kTouchDone
+            touchpad::StartEdit();
+            ShowWindow(g_win, SW_HIDE);
+            return;
+        }
     } else if (Count(i)) {
         Step(i, dir ? dir : 1);
         g_armed = false;
@@ -1480,7 +1548,17 @@ void SettingsKey(WPARAM w, bool repeat) {
 }
 
 // a key while a menu is open (down only)
+void EndTouchEdit() {
+    touchpad::StopEdit();
+    if (!g_active) return;
+    g_cw = 0;  // Tick shows and draws the menu again
+}
+
 void MenuKey(WPARAM w, bool repeat) {
+    if (touchpad::Editing()) {
+        if (w == VK_ESCAPE && !repeat) EndTouchEdit();
+        return;
+    }
     if (g_settings) {
         SettingsKey(w, repeat);
         return;
@@ -1630,6 +1708,8 @@ void MouseClick(POINT p) {
         }
     for (auto& [row, r] : g_hits.rows) {
         if (!In(r.rect, p) || !Pickable(row)) continue;
+        // in the chat's box, not on its send button: still typing
+        if (ChatMode() && g_edit == kOMessage && p.x < r.rect.right - (r.rect.bottom - r.rect.top)) return;
         if (g_edit) {
             int editing = g_edit;
             EditKey(VK_RETURN);  // a click keeps what was typed
@@ -1688,7 +1768,7 @@ void Tick() {
         return;
     }
     if (g_active) {
-        if (!IsIconic(g_game)) {
+        if (!IsIconic(g_game) && !touchpad::Editing()) {
             if (g_win && !IsWindowVisible(g_win)) {
                 ShowWindow(g_win, SW_SHOWNOACTIVATE);
                 g_cw = 0;
@@ -1719,6 +1799,7 @@ void Tick() {
 
 // a menu is up (any thread)
 bool MenuOpen() { return g_active.load(); }
+bool Busy() { return g_active || g_asking || gpu::ShaderBuildStatus(nullptr, nullptr); }
 
 // GameInfo::message, window thread: true takes the message
 bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* result) {
@@ -1811,7 +1892,12 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
         *result = 0;
         return true;
     }
-    if (msg == kOpenSettings) {
+    if (msg == kTouchDone) {
+        EndTouchEdit();
+        *result = 0;
+        return true;
+    }
+    if (msg == kOpenSettings || msg == kTouchMenu) {
         if (!g_active) Open(true);
         *result = 0;
         return true;
@@ -1836,6 +1922,7 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
     if (wp == VK_F1) {
         if (down && !repeat) {
             if (!g_active) Open(true);
+            else if (touchpad::Editing()) EndTouchEdit();
             else if (g_settings) Close();
         }
         return true;
@@ -1845,10 +1932,22 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
         return true;
     }
     if (wp == VK_ESCAPE) {
+#ifdef __ANDROID__
+        if (down && !repeat) Open(true);  // the system's Back: a phone has no F1, and Quit is in the menu
+#else
         if (down && !repeat) Open(false);
+#endif
         return true;
     }
     return false;
+}
+
+// a menu row or the chat takes letters (not from the pad's letter dial): where it ends, above a phone's keyboard
+int Typing() {
+    if (!g_active || !g_edit || g_dial) return 0;
+    for (auto& [row, r] : g_hits.rows)
+        if (ItemAt(row) == g_edit) return std::max(1, int(r.rect.bottom));
+    return 1;
 }
 
 // GameInfo::present, the title's thread at each Swap: Back + Start opens the menu; the game waits while one is open

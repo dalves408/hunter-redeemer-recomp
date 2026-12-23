@@ -11,6 +11,9 @@
 #include <windows.h>
 #else
 #include <pthread.h>
+#include <sched.h>
+
+#include <fstream>
 #endif
 
 namespace kernel {
@@ -95,6 +98,57 @@ void NameHostThread(const char* name) {
 #endif
 }
 
+#ifdef __linux__
+// The console had one processor, and the game's threads hand each other data with plain writes. x86 keeps those in
+// order between processors and ARM does not, but any processor keeps its own: there the guest threads share one.
+// XBE_ONE_CORE=0 or 1 overrides.
+bool OneCore() {
+    static const bool on = [] {
+        if (const char* e = std::getenv("XBE_ONE_CORE")) return *e != '0';
+#ifdef __aarch64__
+        return true;
+#else
+        return false;
+#endif
+    }();
+    return on;
+}
+const cpu_set_t& AllCores() {
+    static const cpu_set_t all = [] {
+        cpu_set_t s;
+        CPU_ZERO(&s);
+        sched_getaffinity(0, sizeof(s), &s);
+        return s;
+    }();
+    return all;
+}
+void PinGuestThread() {
+    if (!OneCore()) return;
+    static const int core = [] {  // the fastest
+        int best = -1;
+        long top = -1;
+        for (int i = 0; i < CPU_SETSIZE; i++) {
+            if (!CPU_ISSET(i, &AllCores())) continue;
+            long khz = 0;
+            std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(i) + "/cpufreq/cpuinfo_max_freq");
+            f >> khz;
+            if (khz > top) {
+                best = i;
+                top = khz;
+            }
+        }
+        LOGR("threads: the game's run on core %d (%ld MHz)", best, top / 1000);
+        return best;
+    }();
+    cpu_set_t one;
+    CPU_ZERO(&one);
+    if (core >= 0) CPU_SET(core, &one);
+    if (core >= 0 && sched_setaffinity(0, sizeof(one), &one)) LOG_FIRST(1, "threads: not kept on one core");
+}
+#else
+void PinGuestThread() {}
+#endif
+
 // recompiled code nests host frames as deep as the guest's calls, give it room
 void Spawn(std::function<void()> fn) {
     auto* f = new std::function<void()>(std::move(fn));
@@ -113,6 +167,7 @@ void Spawn(std::function<void()> fn) {
     pthread_t th;
     pthread_create(&th, &attr, [](void* p) -> void* {
         std::unique_ptr<std::function<void()>> g(static_cast<std::function<void()>*>(p));
+        PinGuestThread();
         (*g)();
         return nullptr;
     }, f);
@@ -280,3 +335,16 @@ bool RunApcs(Thread& t) {
 }
 
 }  // namespace kernel
+
+#ifdef __linux__
+// (linked with --wrap) a thread starts on its maker's cores: the renderer's and the sound's must not get the guest's one
+extern "C" int __real_pthread_create(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*);
+extern "C" int __wrap_pthread_create(pthread_t* t, const pthread_attr_t* a, void* (*fn)(void*), void* arg) {
+    cpu_set_t mine;
+    bool pinned = kernel::OneCore() && !sched_getaffinity(0, sizeof(mine), &mine) && CPU_COUNT(&mine) == 1;
+    if (pinned) sched_setaffinity(0, sizeof(cpu_set_t), &kernel::AllCores());
+    int r = __real_pthread_create(t, a, fn, arg);
+    if (pinned) sched_setaffinity(0, sizeof(mine), &mine);
+    return r;
+}
+#endif

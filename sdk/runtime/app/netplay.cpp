@@ -27,12 +27,15 @@
 #include "app/app.h"
 #include "app/memcard.h"
 #include "app/chatq.h"
+#include "build_id.h"
 #include "app/lobby.h"
 #include "core/log.h"
 #include "gpu/backend.h"
 #include "kernel/kernel.h"
 
+#ifdef _WIN32
 #pragma comment(lib, "ws2_32.lib")
+#endif
 
 namespace netplay {
 namespace {
@@ -194,20 +197,8 @@ void Idle(uint8_t* b) {
     b[0] = 1;
 }
 
-// the executable: two PCs play together only on the same build
-uint64_t BuildId() {
-    wchar_t path[MAX_PATH];
-    GetModuleFileNameW(nullptr, path, MAX_PATH);
-    uint64_t h = 0xCBF29CE484222325ull;
-    if (FILE* f = _wfopen(path, L"rb")) {
-        static uint8_t buf[1 << 16];
-        size_t n;
-        while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0)
-            for (size_t i = 0; i < n; i++) h = (h ^ buf[i]) * 0x100000001B3ull;
-        std::fclose(f);
-    }
-    return h;
-}
+// two PCs play together only on the same version of the game, whichever system each is on (cmake/build_id.cmake)
+uint64_t BuildId() { return kOnlineBuildId; }
 
 void SendTo(int pi, const uint8_t* b, int n) {
     if (g->sock == INVALID_SOCKET || pi < 0 || pi >= g->npr || !g->pr[pi].have) return;
@@ -573,11 +564,15 @@ void GotSave(uint32_t file, uint32_t c, uint64_t total, const uint8_t* d, int le
 }
 
 void Pump() {
+#ifndef _WIN32
+    app::PumpWindow();
+#else
     MSG msg;
     while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+#endif
 }
 
 // main thread: one file from a peer (a guest: the host); false if it is gone
@@ -991,6 +986,7 @@ bool Start() {
     if (const char* d = std::getenv("HR_NETPLAY_DELAY"); d && *d) g->D = std::atoi(d) < 1 ? 1 : std::atoi(d) > 30 ? 30 : std::atoi(d);
     const char* nm = std::getenv("HR_NETPLAY_NAME");
     if (!nm || !*nm) nm = std::getenv("USERNAME");
+    if (!nm || !*nm) nm = std::getenv("USER");
     std::snprintf(g->name, sizeof(g->name), "%s", nm ? nm : "player");
     g->build = BuildId();
 
@@ -1086,7 +1082,7 @@ std::string DataDir(const std::string& normal) {
 }
 
 void Connect() {
-    if (!Active() || g->connected) return;
+    if (!Active()) return;  // connected already or not, the saves are still to come
     LOGR("netplay: connecting before the game starts");
     // restarted from the lobby: this window shows now (the overlay says what it waits for) and the old one goes
     if (app::HandingOver()) std::thread(app::FinishHandover).detach();
@@ -1126,6 +1122,7 @@ void Connect() {
 }
 
 void HostWaitForSaves() {
+    if (g->cards_done) return;  // DataDir waited
     g->receiving = true;
     for (;;) {
         Pump();

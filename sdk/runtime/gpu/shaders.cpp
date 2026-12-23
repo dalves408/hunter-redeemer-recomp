@@ -1031,19 +1031,19 @@ std::string ReversedDepthHlsl(std::string s) {
     return s;
 }
 
-std::string EdgeHlsl() {
-    return Common() + R"(
+namespace {
+
+// corner i of triangle v as EdgeHlsl draws it
+const char* const kEdgeCorner = R"(
 float Cross2(float2 a, float2 b) { return a.x * b.y - a.y * b.x; }
-[maxvertexcount(3)]
-void main(triangle VOut v[3], inout TriangleStream<VOut> strip) {
+VOut EdgeCorner(VOut v[3], int i) {
     float2 p[3];
-    for (int i = 0; i < 3; i++) p[i] = v[i].pos.xy / v[i].pos.w;
+    for (int n = 0; n < 3; n++) p[n] = v[n].pos.xy / v[n].pos.w;
     float det = Cross2(p[1] - p[0], p[2] - p[0]);
     // only a layer facing the screen (the same depth at its three corners: the background art), not 3D shapes that
     // happen to have a corner on the edge (the rings)
     bool flat = abs(v[1].pos.w - v[0].pos.w) <= 1e-3 * abs(v[0].pos.w) &&
                 abs(v[2].pos.w - v[0].pos.w) <= 1e-3 * abs(v[0].pos.w);
-    for (int i = 0; i < 3; i++) {
         VOut o = v[i];
         float x = p[i].x;
         float to = abs(x + hud.z) <= hud.w ? -1 : abs(x - hud.z) <= hud.w ? 1 : 0;
@@ -1064,10 +1064,54 @@ void main(triangle VOut v[3], inout TriangleStream<VOut> strip) {
             o.fogamt = b0 * v[0].fogamt + b1 * v[1].fogamt + b2 * v[2].fogamt;
             o.pos.x = to * v[i].pos.w;
         }
-        strip.Append(o);
-    }
+        return o;
 }
 )";
+
+}  // namespace
+
+std::string EdgeHlsl() {
+    return Common() + kEdgeCorner + R"(
+[maxvertexcount(3)]
+void main(triangle VOut v[3], inout TriangleStream<VOut> strip) {
+    for (int i = 0; i < 3; i++) strip.Append(EdgeCorner(v, i));
+}
+)";
+}
+
+std::string EdgeVertexHlsl(std::string s, uint16_t regs) {
+    const char* entry = "VOut main(";
+    size_t at = s.find(entry);
+    size_t open = at == std::string::npos ? at : at + std::strlen(entry);
+    size_t space = open == std::string::npos ? open : s.find(' ', open);
+    if (space == std::string::npos) return {};
+    std::string input = s.substr(open, space - open);
+    size_t decl = s.find("struct " + input + " {");
+    size_t end = decl == std::string::npos ? decl : s.find("};", decl);
+    if (end == std::string::npos) return {};
+    std::string fields = s.substr(decl, end - decl);
+    fields = fields.substr(fields.find('{') + 1);
+    s.replace(at, std::strlen(entry), "VOut Corner(");
+    s += kEdgeCorner;
+    std::string params, body;
+    for (int c = 1; c < 3; c++) {
+        // the triangle's next corners are read beside this one, 16 and 32 semantics up
+        std::string f = fields;
+        for (size_t p = 0; (p = f.find("ATTR", p)) != std::string::npos;) {
+            p += 4;
+            size_t e = p;
+            while (e < f.size() && f[e] >= '0' && f[e] <= '9') e++;
+            f.replace(p, e - p, F("%d", std::stoi(f.substr(p, e - p)) + 16 * c));
+        }
+        s += F("struct VNext%d {", c) + f + "};\n";
+        params += F(", VNext%d n%d", c, c);
+        body += F("    %s i%d;\n", input.c_str(), c);
+        for (int r = 0; r < 16; r++)
+            if ((regs >> r) & 1) body += F("    i%d.v%d = n%d.v%d;\n", c, r, c, r);
+    }
+    return s + "VOut main(" + input + " i0" + params + ") {\n" + body +
+           "    VOut v[3];\n    v[0] = Corner(i0);\n    v[1] = Corner(i1);\n    v[2] = Corner(i2);\n"
+           "    return EdgeCorner(v, 0);\n}\n";
 }
 
 // a point covers its console pixel, several host pixels on an upscaled target: drawn as a quad of that size

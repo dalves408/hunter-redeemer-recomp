@@ -68,6 +68,9 @@ std::string PointHlsl();
 // units, within hud.w) are moved out to the screen's edge, everything they carry extended at the triangle's own rate;
 // with the texture mirrored there, the menu's background art reaches the edges as its own mirror image
 std::string EdgeHlsl();
+// EdgeHlsl's work in the vertex shader itself, for a GPU without geometry shaders: each vertex also brings the
+// triangle's next two corners, as ATTR16.. and ATTR32..; empty when the shader does not fit
+std::string EdgeVertexHlsl(std::string s, uint16_t regs);
 
 // HLSL a backend extension adds; the defaults write the console path
 struct ShaderHooks {

@@ -132,6 +132,7 @@ struct Panel {
     std::vector<std::string> tabs;  // the tabs' names; empty: kPageName
     RECT rect{};                 // drawn here
     RECT tab_rect[4]{};
+    RECT chat_input{};           // the chat's message box and its send button, a disc as wide as the box is high
 };
 
 SIZE PanelSize(const Panel& p, int u);

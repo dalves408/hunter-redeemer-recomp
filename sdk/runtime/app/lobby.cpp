@@ -33,11 +33,14 @@
 #include <thread>
 
 #include "app/chatq.h"
+#include "build_id.h"
 #include "app/netplay.h"
 #include "core/log.h"
 #include "kernel/kernel.h"
 
+#ifdef _WIN32
 #pragma comment(lib, "ws2_32.lib")
+#endif
 
 namespace lobby {
 
@@ -106,23 +109,8 @@ void Wsa() {
     (void)once;
 }
 
-// the executable: two PCs play together only on the same build (as netplay.cpp's)
-uint64_t BuildId() {
-    static const uint64_t id = [] {
-        wchar_t path[MAX_PATH];
-        GetModuleFileNameW(nullptr, path, MAX_PATH);
-        uint64_t h = 0xCBF29CE484222325ull;
-        if (FILE* f = _wfopen(path, L"rb")) {
-            std::vector<uint8_t> buf(1 << 16);
-            size_t n;
-            while ((n = std::fread(buf.data(), 1, buf.size(), f)) > 0)
-                for (size_t i = 0; i < n; i++) h = (h ^ buf[i]) * 0x100000001B3ull;
-            std::fclose(f);
-        }
-        return h;
-    }();
-    return id;
-}
+// two PCs play together only on the same version of the game (as netplay.cpp's)
+uint64_t BuildId() { return kOnlineBuildId; }
 
 void AddLocked(int who, const char* name, const char* text, bool toast) {
     Line& l = g_lines[g_nlines % kLines];
@@ -479,6 +467,7 @@ void Target(uint32_t ip) {
 }
 
 // a command's output, line by line (tailscale status): hidden, two seconds at most
+#ifdef _WIN32
 std::vector<std::string> RunLines(const std::wstring& exe, const std::wstring& args) {
     std::vector<std::string> lines;
     SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
@@ -530,10 +519,26 @@ std::vector<std::string> RunLines(const std::wstring& exe, const std::wstring& a
     }
     return lines;
 }
+#else
+std::vector<std::string> RunLines(const std::wstring& exe, const std::wstring& args) {
+    std::vector<std::string> lines;
+    std::string command = "timeout 2 " + Narrow((exe + L" " + args).c_str()) + " 2>/dev/null";
+    if (FILE* p = popen(command.c_str(), "re")) {
+        char line[1024];
+        while (std::fgets(line, sizeof(line), p)) lines.push_back(line);
+        pclose(p);
+    }
+    return lines;
+}
+#endif
 
 void TailscalePeers() {
+#ifdef _WIN32
     std::wstring exe = L"C:\\Program Files\\Tailscale\\tailscale.exe";
     if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) exe = L"tailscale.exe";
+#else
+    std::wstring exe = L"tailscale";
+#endif
     for (const std::string& l : RunLines(exe, L"status")) {
         unsigned a, b, c, d;
         if (std::sscanf(l.c_str(), "%u.%u.%u.%u", &a, &b, &c, &d) != 4 || a > 255 || b > 255 || c > 255 || d > 255) continue;
@@ -663,9 +668,14 @@ void SetEnv(const char* name, const std::string& v) {
 }
 
 [[noreturn]] void Restart() {
+#ifdef _WIN32
     wchar_t self[MAX_PATH];
     GetModuleFileNameW(nullptr, self, MAX_PATH);
     std::string exe = std::filesystem::path(self).stem().string();
+#else
+    std::error_code ec;
+    std::string exe = std::filesystem::read_symlink("/proc/self/exe", ec).filename().string();
+#endif
     logx::Flush();
     kernel::Relaunch(exe.c_str());
 }
@@ -687,6 +697,7 @@ bool Open(bool host, const std::string& addr, int port, const std::string& name,
     std::memset(g_me, 0, sizeof(g_me));
     if (!name.empty()) std::snprintf(g_me, sizeof(g_me), "%s", name.c_str());
     else if (const char* u = std::getenv("USERNAME"); u && *u) std::snprintf(g_me, sizeof(g_me), "%s", u);
+    else if (const char* n = std::getenv("USER"); n && *n) std::snprintf(g_me, sizeof(g_me), "%s", n);
     else std::snprintf(g_me, sizeof(g_me), "Player");
     chatq::Clean(g_me);
     sockaddr_in a{};
@@ -927,6 +938,16 @@ std::string LocalAddrs() {
         }
         freeaddrinfo(res);
     }
+#ifndef _WIN32
+    INTERFACE_INFO ii[32];  // the host's name often leads to no address of the PC's own there
+    DWORD bytes = 0;
+    if (WSAIoctl(INVALID_SOCKET, SIO_GET_INTERFACE_LIST, nullptr, 0, ii, sizeof(ii), &bytes, nullptr, nullptr) == 0)
+        for (size_t i = 0; i < bytes / sizeof(ii[0]); i++) {
+            uint32_t ip = ntohl(ii[i].iiAddress.AddressIn.sin_addr.s_addr);
+            if (!(ii[i].iiFlags & IFF_UP) || (ip >> 24) == 127u || (ip >> 16) == (169u << 8 | 254u)) continue;
+            if (std::find(a.begin(), a.end(), ip) == a.end()) a.push_back(ip);
+        }
+#endif
     std::stable_sort(a.begin(), a.end(), [](uint32_t x, uint32_t y) { return Rank(x) < Rank(y); });
     cached.clear();
     for (size_t i = 0; i < a.size() && i < 2; i++) cached += (i ? ",  " : "") + Dotted(a[i]);

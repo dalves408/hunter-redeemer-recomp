@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <thread>
 #include <vector>
 
 #include "app/app.h"
@@ -157,6 +158,9 @@ HCURSOR MakeCursor(int size, int hx, int hy, F&& shade) {
             auto ch = [&](float v) { return uint32_t(std::clamp(v / a * 255.0f + 0.5f, 0.0f, 255.0f)); };
             px[size_t(y) * size + x] = (ch(a / 16 * a) << 24) | (ch(r) << 16) | (ch(g) << 8) | ch(b);
         }
+#ifndef _WIN32
+    return CreateColorCursor(px.data(), size, hx, hy);
+#else
     BITMAPV5HEADER bh{};
     bh.bV5Size = sizeof(bh);
     bh.bV5Width = size;
@@ -178,6 +182,7 @@ HCURSOR MakeCursor(int size, int hx, int hy, F&& shade) {
     DeleteObject(mask);
     DeleteObject(color);
     return c;
+#endif
 }
 
 float Seg(float px, float py, float ax, float ay, float bx, float by) {  // distance to a segment
@@ -328,7 +333,7 @@ void Window(void*) {
     static bool started = false;
     if (started) return;
     started = true;
-    CloseHandle(CreateThread(nullptr, 0, [](void*) -> DWORD {
+    std::thread([] {
         POINT last{};
         GetCursorPos(&last);
         bool hidden = false;
@@ -345,7 +350,7 @@ void Window(void*) {
                 PostMessageW(hwnd, kCursorChanged, 0, 0);
             }
         }
-    }, nullptr, 0, nullptr));
+    }).detach();
 }
 
 // window messages before the menus: the cursor

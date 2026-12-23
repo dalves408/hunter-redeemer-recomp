@@ -16,6 +16,7 @@
 #endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <windows.h>  // Sleep
 
 #include <algorithm>
 #include <array>
@@ -305,14 +306,18 @@ void Pump() {
     for (;;) {
         fd_set set;
         FD_ZERO(&set);
+        int count = 0;
         {
             std::lock_guard<std::mutex> lock(g_lock);
             for (auto& p : g_pending) {
                 auto it = g_sockets.find(p.sock);
-                if (it != g_sockets.end() && set.fd_count < FD_SETSIZE) FD_SET(it->second.s, &set);
+                if (it != g_sockets.end() && count < FD_SETSIZE) {
+                    FD_SET(it->second.s, &set);
+                    count++;
+                }
             }
         }
-        if (!set.fd_count) {
+        if (!count) {
             Sleep(1);
             continue;
         }

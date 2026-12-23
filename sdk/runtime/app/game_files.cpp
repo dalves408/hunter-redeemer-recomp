@@ -8,7 +8,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#ifdef _WIN32
 #include <shobjidl.h>
+#endif
 
 #include <algorithm>
 #include <cwctype>
@@ -20,11 +22,17 @@
 #include "kernel/crypto.h"
 #include "kernel/disc.h"
 
+#ifdef _WIN32
 #pragma comment(lib, "ole32.lib")
+#endif
 
 extern const char kImageSha1[];  // the xbe recompiled into this executable, written by CMake
 
 namespace app {
+
+#ifndef _WIN32
+std::filesystem::path PickPath(bool folder);  // posix/window.cpp: the desktop's file dialog, empty when cancelled
+#endif
 
 namespace {
 
@@ -77,6 +85,9 @@ void SavePath(const fs::path& p) {
 }
 
 // asks for the player's copy: a disc image or the folder with default.xbe; empty when they cancel
+#ifdef __ANDROID__
+fs::path PickGame(const wchar_t*) { return {}; }  // SetupActivity asks and copies it to assets
+#else
 fs::path PickGame(const wchar_t* why) {
     std::wstring text = std::wstring(why) +
                         L"\n\nChoose your copy of the game (the Xbox disc, USA):\n\n"
@@ -86,6 +97,7 @@ fs::path PickGame(const wchar_t* why) {
     int r = MessageBoxW(nullptr, text.c_str(), kGame.short_title, MB_ICONINFORMATION | MB_YESNOCANCEL);
     if (r == IDCANCEL) return {};
     bool folder = r == IDNO;
+#ifdef _WIN32
     HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     fs::path out;
     IFileOpenDialog* dlg = nullptr;
@@ -112,8 +124,12 @@ fs::path PickGame(const wchar_t* why) {
         dlg->Release();
     }
     if (SUCCEEDED(co)) CoUninitialize();
+#else
+    fs::path out = PickPath(folder);
+#endif
     return out;
 }
+#endif
 
 bool ReadHostFile(const fs::path& path, std::vector<uint8_t>& out) {
     std::ifstream f(path, std::ios::binary);

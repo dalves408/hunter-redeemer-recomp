@@ -14,9 +14,17 @@ using std::min;
 }  // namespace Gdiplus
 #include <objidl.h>
 #include <gdiplus.h>
+#ifdef _WIN32
 #pragma comment(lib, "gdiplus.lib")
+#endif
 
 #include "ui_resources.h"
+
+#ifdef _WIN32
+#define CONFIG_TOO " or Config.exe"
+#else
+#define CONFIG_TOO ""  // there is no config program
+#endif
 
 namespace hui {
 
@@ -380,6 +388,14 @@ void DrawButton(Surface& s, Button& b, int u) {
     if (b.hover) Tint(s, r, RGB(255, 255, 255), 0.12f);
     Frame(s, r, b.focused ? kTextHi : b.primary ? RGB(255, 140, 90) : kSteelDim, b.focused ? std::max(2, u / 16) : 1);
     HFONT f = Title(u * 52 / 100);
+    SIZE ext{};
+    HGDIOBJ old = SelectObject(s.dc, f);
+    GetTextExtentPoint32A(s.dc, b.label.c_str(), int(b.label.size()), &ext);
+    SelectObject(s.dc, old);
+    if (int room = r.right - r.left - u / 3; ext.cx > room && ext.cx > 0) {  // a wider font than Windows': smaller
+        DeleteObject(f);
+        f = Title(u * 52 / 100 * room / ext.cx);
+    }
     Text(s, r, b.label, f, b.primary || b.focused ? kTextHi : kText, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     DeleteObject(f);
 }
@@ -874,6 +890,8 @@ void DrawPanel(Surface& s, Panel& p, int x, int y, int u) {
     if (p.chat) {
         RECT cr{bx, y0, br, y0 + p.slots * u - u / 6};
         DrawChatCard(s, *p.chat, cr);
+        float k = float(cr.right - cr.left) / 624.f;
+        p.chat_input = {cr.left + LONG(18 * k), cr.bottom - LONG(44 * k), cr.left + LONG(606 * k), cr.bottom - LONG(8 * k)};
     }
     // over the key list (the CONTROLS tab) the settings rows are smaller, to leave the list room
     const int cu = u * 68 / 100;
@@ -1008,6 +1026,16 @@ void DrawDialog(Surface& s, Dialog& d, int x, int y, int u) {
 
 SIZE ConsentSize(int u) { return {u * 16, u * 76 / 10}; }
 
+#ifdef __ANDROID__
+#define DEVICE "device"
+#define MENU_WAY "Back"
+constexpr int kConsentText = 39;  // hundredths of a unit; the system's font there is wider
+#else
+#define DEVICE "PC"
+#define MENU_WAY "F1"
+constexpr int kConsentText = 44;
+#endif
+
 void DrawConsent(Surface& s, Consent& c, int x, int y, int u) {
     SIZE size = ConsentSize(u);
     c.rect = {x, y, x + size.cx, y + size.cy};
@@ -1017,9 +1045,9 @@ void DrawConsent(Surface& s, Consent& c, int x, int y, int u) {
     HFONT ft = Title(u * 90 / 100);
     FireText(s, {l, y + u * 3 / 10, r, y + u * 15 / 10}, "SHARE NEW SHADERS?", ft, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     DeleteObject(ft);
-    HFONT fi = Body(u * 44 / 100);
+    HFONT fi = Body(u * kConsentText / 100);
     Text(s, {l + u / 2, y + u * 17 / 10, r - u / 2, y + u * 30 / 10},
-         "This project is new, and every PC builds shaders we haven't collected yet. Share yours to cut stutters for "
+         "This project is new, and every " DEVICE " builds shaders we haven't collected yet. Share yours to cut stutters for "
          "other players and help the project grow.",
          fi, kText, DT_CENTER | DT_TOP | DT_WORDBREAK);
     DeleteObject(fi);
@@ -1051,7 +1079,7 @@ void DrawConsent(Surface& s, Consent& c, int x, int y, int u) {
             p.Circle(cx, cy, dot / 2.f, kKeyCol[i]);
         }
     }
-    HFONT fk = BodyBold(u * 60 / 100), fw = Title(u * 70 / 100), fl = Body(u * 44 / 100);
+    HFONT fk = BodyBold(u * 60 / 100), fw = Title(u * 70 / 100), fl = Body(u * kConsentText / 100);
     for (int i = 0; i < 2; i++) {
         int a = c.card[i].left + u / 3;
         Text(s, {a, ct + u / 3, a + dot, ct + u / 3 + dot}, kKey[i], fk, kTextHi, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -1066,7 +1094,7 @@ void DrawConsent(Surface& s, Consent& c, int x, int y, int u) {
 
     HFONT fs = Body(u * 38 / 100);
     Text(s, {l, cb + u * 3 / 10, r, y + size.cy - u / 4},
-         "Only shader data is shared: no names, saves or PC details.\nChange this any time in F1 > CONTROLS or Config.exe.",
+         "Only shader data is shared: no names, saves or " DEVICE " details.\nChange this any time in " MENU_WAY " > CONTROLS" CONFIG_TOO ".",
          fs, kSteel, DT_CENTER | DT_TOP);
     DeleteObject(fs);
     Chrome(s, c.rect, u);

@@ -15,6 +15,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <bit>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -47,6 +48,12 @@
 #include "kernel/kernel.h"
 
 using Microsoft::WRL::ComPtr;
+
+#ifndef _WIN32
+namespace d3dvk {
+bool HasGeometryShaders();  // posix/d3d11_vk.cpp
+}
+#endif
 
 namespace gpu {
 
@@ -448,6 +455,8 @@ struct DrawShaders {
     bool quad = false;
     bool fixed_transform = false;  // fixed function on untransformed vertices: the shader reads matrices and lights
     bool sprite = false;           // a program's points drawn as point sprites (SpriteHlsl)
+    bool corners = false;          // points on a GPU without geometry shaders (PointCornersHlsl)
+    bool edge = false;             // a widened menu's triangles there (EdgeVertexHlsl)
     FixedKey fk;
     uint64_t vkey = 0;
     uint64_t vh = 0;
@@ -621,6 +630,7 @@ private:
     void ApplyPipeline(const State& s, const Pipeline* p);
     void UpdateTargetUsed(uint32_t data);
     void DrawGeometry(const Assembled& a);
+    void DrawEdgeGeometry(const Assembled& a);
     // visibility tests
     ID3D11Query* BeginCountedDraw(const State& s);
     void EndCountedDraw(ID3D11Query* q);
@@ -1466,7 +1476,11 @@ void D3D11Backend::WarmShaders() {
 // shaders.cache: "HRSHADER" and a version, then records of hash (8 bytes), size (4 bytes) and the compiled code; a new
 // shader is added at the end. A damaged or foreign file is ignored and started again.
 constexpr char kCacheMagic[8] = {'H', 'R', 'S', 'H', 'A', 'D', 'E', 'R'};
+#ifdef _WIN32
 constexpr uint32_t kCacheVersion = 1;
+#else
+constexpr uint32_t kCacheVersion = 101;  // SPIR-V (posix/spirv_blob.h)
+#endif
 
 void D3D11Backend::LoadShaderCache() {
     std::filesystem::path path = app::ExeDir() / "shaders.cache";
@@ -1494,7 +1508,7 @@ void D3D11Backend::LoadShaderCache() {
         std::fwrite(&kCacheVersion, 4, 1, cache_out_);
         std::fflush(cache_out_);
     }
-    LOGR("d3d11: %zu shaders from %ls%s", disk_.size(), path.filename().c_str(), cache_out_ ? "" : " (cannot write it)");
+    LOGR("d3d11: %zu shaders from %s%s", disk_.size(), path.filename().string().c_str(), cache_out_ ? "" : " (cannot write it)");
 }
 
 void D3D11Backend::SaveShader(uint64_t hash, ID3DBlob* code) {
@@ -2008,12 +2022,27 @@ void D3D11Backend::UploadTarget(Target& t, const Surface& s) {
 }
 
 // the key's vertex attributes, ATTR0 to ATTR15 in register order; returns how many
+// geometry shaders are there; not on phones, whose drivers have none, slow ones or ones that crash
+bool GeometryShaders() {
+#ifdef _WIN32
+    return true;
+#else
+    return d3dvk::HasGeometryShaders();
+#endif
+}
+
+constexpr uint32_t kEdgeBuffers = 5;  // EdgeVertexHlsl: a corner's buffers, the next corners' this many slots up each
+
 uint32_t FillInputLayout(const PsoKey& k, D3D11_INPUT_ELEMENT_DESC el[16]) {
     uint32_t n = 0;
-    for (uint32_t r = 0; r < 16; r++) {
-        if (!((k.regs >> r) & 1)) continue;
-        uint32_t e = k.elements[r];
-        el[n++] = {"ATTR", r, DXGI_FORMAT(e & 0xFF), (e >> 8) & 0xFF, e >> 16, D3D11_INPUT_PER_VERTEX_DATA, 0};
+    uint32_t corners = k.edge && !GeometryShaders() ? 3 : 1;
+    for (uint32_t c = 0; c < corners; c++) {
+        for (uint32_t r = 0; r < 16 && n < 16; r++) {
+            if (!((k.regs >> r) & 1)) continue;
+            uint32_t e = k.elements[r];
+            el[n++] = {"ATTR", r + 16 * c, DXGI_FORMAT(e & 0xFF), ((e >> 8) & 0xFF) + kEdgeBuffers * c, e >> 16,
+                       D3D11_INPUT_PER_VERTEX_DATA, 0};
+        }
     }
     return n;
 }
@@ -2058,6 +2087,34 @@ void main(point VOut v[1], inout TriangleStream<VOut> strip) {
     }
 }
 )";
+}
+
+// PointHlsl's and SpriteHlsl's work in the vertex shader itself, which runs once for each corner of a point's square
+std::string PointCornersHlsl(std::string s, bool sprite) {
+    const char* entry = "VOut main(";
+    size_t at = s.find(entry);
+    size_t open = at == std::string::npos ? at : at + std::strlen(entry);
+    size_t space = open == std::string::npos ? open : s.find(' ', open);
+    if (space == std::string::npos) {
+        LOGE("d3d11: a vertex shader no longer fits PointCornersHlsl");
+        return s;
+    }
+    std::string input = s.substr(open, space - open);
+    s.replace(at, std::strlen(entry), "VOut Point(");
+    s += "VOut main(" + input + " vertex, uint corner_id : SV_VertexID) {\n    VOut o = Point(vertex);\n";
+    s += sprite ? R"(    float2 half_size = o.tc3.x * o.pos.w / surf.xy;
+    float2 corner = float2(corner_id & 1, corner_id >> 1);
+    o.pos.x += (corner.x * 2 - 1) * half_size.x;
+    o.pos.y -= (corner.y * 2 - 1) * half_size.y;
+    o.tc0 = float4(corner, 0, 1);
+    o.tc3 = o.tc0;
+)"
+                : R"(    float2 half_pixel = o.pos.w / surf.xy;
+    float2 back = (0.5 - 1e-3) * 2 * half_pixel / surf.w;
+    o.pos.x += (corner_id & 1) ? half_pixel.x : -half_pixel.x - back.x;
+    o.pos.y += (corner_id & 2) ? -half_pixel.y : half_pixel.y + back.y;
+)";
+    return s + "    return o;\n}\n";
 }
 
 float D3D11Backend::TargetScale() const {
@@ -2113,7 +2170,7 @@ const Pipeline* D3D11Backend::EnsurePipeline(const PsoKey& k, const DrawShaders&
     rd.ScissorEnable = TRUE;
     // a point is drawn as its whole console pixel, or a sprite as its square, by a geometry shader, solid, front
     // facing and never culled
-    if (k.edge && k.topo == uint32_t(Topology::Triangles)) {
+    if (k.edge && k.topo == uint32_t(Topology::Triangles) && GeometryShaders()) {
         uint64_t gh;
         ID3DBlob* gs = Compile(EdgeHlsl(), "main", "gs_5_0", gh);
         p.gs = GeometryShader(gh, gs);
@@ -2464,6 +2521,9 @@ DrawShaders ClassifyShaders(const State& s, const Assembled& a, uint32_t count) 
     sh.fixed_transform = !sh.prog && !a.pretransformed;
     sh.sprite = points && sh.prog && s.rs[kRsPointSpriteEnable];
     if (!sh.prog) sh.fk = MakeFixedKey(s);
+#ifndef _WIN32
+    sh.corners = points && !d3dvk::HasGeometryShaders();
+#endif
     return sh;
 }
 
@@ -2477,6 +2537,8 @@ constexpr uint64_t kDeclarationSalt = 0x10000;    // fixed function seed, above 
 constexpr uint64_t kPretransformedSalt = 0x5A5A;  // screen space fixed function vertices, apart from untransformed
 constexpr uint64_t kQuadSalt = 0xC3C30000;        // the QuadHlsl variant, apart from the plain shader
 constexpr uint64_t kSpriteSalt = 0x3C3C0000;      // the SpriteSizeHlsl variant
+constexpr uint64_t kCornersSalt = 0x66660000;     // the PointCornersHlsl variant
+constexpr uint64_t kEdgeSalt = 0x99990000;        // the EdgeVertexHlsl variant
 
 uint64_t VertexKey(const State& s, const Assembled& a, const DrawShaders& sh) {
     uint64_t seed = sh.prog ? s.vs->hash ^ a.regs : Hash(&s.vs_handle, 4, a.regs | kDeclarationSalt);
@@ -2484,6 +2546,8 @@ uint64_t VertexKey(const State& s, const Assembled& a, const DrawShaders& sh) {
     if (!sh.prog && a.pretransformed) vkey ^= kPretransformedSalt;
     if (sh.quad) vkey ^= kQuadSalt;
     if (sh.sprite) vkey ^= kSpriteSalt;
+    if (sh.corners) vkey ^= kCornersSalt;
+    if (sh.edge) vkey ^= kEdgeSalt;
     if (!sh.prog) vkey = Hash(&sh.fk, sizeof(sh.fk), vkey);
     return vkey;
 }
@@ -2519,6 +2583,12 @@ void D3D11Backend::EnsureVertexShader(const State& s, const Assembled& a, DrawSh
         if (found || (!wait && !wait_all_ && queued_.count(sh.vh))) return;
     }
     std::string src = ReversedDepthHlsl(VertexHlsl(s, a, sh));
+    if (sh.corners) src = PointCornersHlsl(std::move(src), sh.sprite);
+    if (sh.edge) {
+        std::string e = EdgeVertexHlsl(src, a.regs);
+        if (e.empty()) LOGE("d3d11: a vertex shader no longer fits EdgeVertexHlsl");
+        else src = std::move(e);
+    }
     sh.vs_code = Shader(sh.quad ? QuadHlsl(std::move(src)) : src, "main", "vs_5_0", sh.vh, wait);
     if (known) return;
     shader_src_[sh.vkey] = sh.vh;
@@ -3136,6 +3206,50 @@ D3D_PRIMITIVE_TOPOLOGY PrimitiveTopology(const Assembled& a) {
     return a.strip ? D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 }
 
+// each triangle's corners in turn, every one with the two after it in the slots kEdgeBuffers up (EdgeVertexHlsl)
+void D3D11Backend::DrawEdgeGeometry(const Assembled& a) {
+    std::vector<uint32_t> order;
+    uint32_t n = a.index_count ? a.index_count : a.draw_count;
+    auto vertex = [&](uint32_t i) {
+        if (!a.index_count) return i;
+        uint32_t v = 0;
+        std::memcpy(&v, static_cast<const uint8_t*>(a.index_src) + size_t(i) * (a.index16 ? 2 : 4), a.index16 ? 2 : 4);
+        return v + uint32_t(a.base_vertex);
+    };
+    for (uint32_t i = 0; i + 2 < n; i += a.strip ? 1 : 3) {
+        bool odd = a.strip && (i & 1);
+        order.push_back(vertex(odd ? i + 1 : i));
+        order.push_back(vertex(odd ? i : i + 1));
+        order.push_back(vertex(i + 2));
+    }
+    if (order.empty()) return;
+    ID3D11Buffer* bufs[16] = {};
+    UINT strides[16] = {};
+    UINT offsets[16] = {};
+    std::vector<uint8_t> out;
+    for (uint32_t i = 0; i < a.buffer_count; i++) {
+        const VertexBuffer& b = a.buffers[i];
+        if (!b.src || !b.bytes || !b.stride) continue;
+        for (uint32_t c = 0; c < 3; c++) {
+            out.assign(order.size() * b.stride, 0);
+            for (size_t v = 0; v < order.size(); v++) {
+                size_t at = size_t(order[v - v % 3 + (v + c) % 3]) * b.stride;
+                if (at >= b.bytes) continue;
+                std::memcpy(out.data() + v * b.stride, b.src + at, std::min<size_t>(b.stride, b.bytes - at));
+            }
+            uint32_t slot = i + kEdgeBuffers * c, off;
+            bufs[slot] = RingWrite(vring_, out.data(), uint32_t(out.size()), 16, off);
+            strides[slot] = b.stride;
+            offsets[slot] = off;
+        }
+    }
+    ctx_->IASetVertexBuffers(0, kEdgeBuffers * 3, bufs, strides, offsets);
+    if (binds_.topology != D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST)
+        ctx_->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    binds_.topology = D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+    ctx_->Draw(UINT(order.size()), 0);
+}
+
 void D3D11Backend::DrawGeometry(const Assembled& a) {
     ID3D11Buffer* bufs[16] = {};
     UINT strides[16] = {};
@@ -3152,6 +3266,18 @@ void D3D11Backend::DrawGeometry(const Assembled& a) {
     D3D_PRIMITIVE_TOPOLOGY topology = PrimitiveTopology(a);
     if (topology != binds_.topology) ctx_->IASetPrimitiveTopology(topology);
     binds_.topology = topology;
+#ifndef _WIN32
+    if (a.index_count && a.topology == Topology::Points && !d3dvk::HasGeometryShaders()) {
+        // the corners are what such a point's vertex numbers count (PointCornersHlsl)
+        for (uint32_t i = 0; i < a.index_count; i++) {
+            const uint8_t* at = static_cast<const uint8_t*>(static_cast<const void*>(a.index_src));
+            uint32_t v = 0;
+            std::memcpy(&v, at + size_t(i) * (a.index16 ? 2 : 4), a.index16 ? 2 : 4);
+            ctx_->Draw(1, v + uint32_t(a.base_vertex));
+        }
+        return;
+    }
+#endif
     if (a.index_count) {
         uint32_t ibytes = a.index_count * (a.index16 ? 2 : 4);
         uint32_t off;
@@ -3308,10 +3434,6 @@ void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         return;
     }
 
-    // pipeline
-    PsoKey k;
-    BuildPipelineKey(s, a, sh.vh, sh.ph, k);
-    k.sprite = sh.sprite;
     // a widened menu's 3D: its background art carried out to the screen's edges, mirrored (EdgeHlsl)
     {
         const Target* bt = bound_rt_ ? bound_rt_ : bound_ds_;
@@ -3321,9 +3443,26 @@ void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
         // 256 x 256 rings are 1024 wide on the GPU and were extended (their edges flickered again)
         bool art = stages.res[0] && !stages.rt[0] && stages.guest_w[0] >= 512;
         edge_draw_ = menu_wide_ > 1.001f && bt && ScreenSized(*bt) && !a.pretransformed &&
-                     k.topo == uint32_t(Topology::Triangles) && art;
-        k.edge = edge_draw_;
+                     a.topology == Topology::Triangles && art;
     }
+    if (edge_draw_ && !GeometryShaders()) {
+        // three corners' registers are read at once, 16 at most
+        edge_draw_ = sh.edge = a.regs && std::popcount(a.regs) <= 5 && a.buffer_count <= kEdgeBuffers;
+        if (sh.edge) {
+            sh.vkey = VertexKey(s, a, sh);
+            EnsureVertexShader(s, a, sh, wait);
+            if (!sh.vs_code) {
+                g_shader_stats.skipped++;
+                return;
+            }
+        }
+    }
+
+    // pipeline
+    PsoKey k;
+    BuildPipelineKey(s, a, sh.vh, sh.ph, k);
+    k.sprite = sh.sprite;
+    k.edge = edge_draw_;
     const Pipeline* pso = EnsurePipeline(k, sh);
     if (!pso) return;
     if (ext_) binds_ = {};  // the extension may set anything
@@ -3355,7 +3494,8 @@ void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
 
     // geometry, counted while the title runs a visibility test
     ID3D11Query* query = BeginCountedDraw(s);
-    DrawGeometry(a);
+    if (sh.edge) DrawEdgeGeometry(a);
+    else DrawGeometry(a);
     EndCountedDraw(query);
 
     // developer: XBE_CAPTURE_DRAWS=<first>-<last> saves the target after each of those draws of a captured frame

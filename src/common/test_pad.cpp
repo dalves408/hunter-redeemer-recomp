@@ -45,6 +45,10 @@ struct Step {
 // watch<hex>: while the step runs, a guard page catches writes to the 16 bytes at that guest address and the host code
 // addresses that made them are logged when it ends (llvm-symbolizer turns them into the recompiled sub_ functions)
 namespace watch {
+#ifndef _WIN32
+void Start(uint32_t) { LOGR("pad script: watch works on Windows only"); }
+void Stop() {}
+#else
 uint8_t* g_page = nullptr;
 uintptr_t g_lo = 0, g_hi = 0;
 volatile bool g_on = false;
@@ -124,6 +128,7 @@ void Stop() {
     }
     g_seq_n = 0;
 }
+#endif
 }  // namespace watch
 
 std::vector<Step> Parse(const char* text) {
@@ -207,11 +212,22 @@ void Pad(int port, input::Pad& p) {
                 // mapped pages as they are, the rest as zeros
                 static std::vector<char> zero(1 << 16);
                 const char* base = static_cast<const char*>(kernel::HostPtr(0));
+#ifndef _WIN32
+                std::ifstream mem("/proc/self/mem", std::ios::binary);  // a read of what is not mapped fails
+                std::vector<char> page(zero.size());
+#endif
                 for (size_t off = 0; off < (64u << 20); off += zero.size()) {
+#ifndef _WIN32
+                    mem.clear();
+                    mem.seekg(std::streamoff(reinterpret_cast<uintptr_t>(base + off)));
+                    bool read = bool(mem.read(page.data(), std::streamsize(page.size())));
+                    out.write(read ? page.data() : zero.data(), std::streamsize(zero.size()));
+#else
                     MEMORY_BASIC_INFORMATION mi{};
                     bool mapped = VirtualQuery(base + off, &mi, sizeof(mi)) && mi.State == MEM_COMMIT &&
                                   !(mi.Protect & (PAGE_NOACCESS | PAGE_GUARD));
                     out.write(mapped ? base + off : zero.data(), std::streamsize(zero.size()));
+#endif
                 }
                 LOGR("pad script: memory at %u ms -> %s", now, path.string().c_str());
             }

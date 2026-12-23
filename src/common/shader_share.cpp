@@ -28,7 +28,11 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#ifdef _WIN32
 #include <winhttp.h>
+#else
+#include "posix/http.h"
+#endif
 
 #include <cctype>
 #include <chrono>
@@ -46,7 +50,9 @@
 #include "core/log.h"
 #include "gpu/backend.h"
 
+#ifdef _WIN32
 #pragma comment(lib, "winhttp.lib")
+#endif
 
 namespace shareshaders {
 
@@ -114,6 +120,7 @@ std::string FormEncode(const std::string& s) {
     return o;
 }
 
+#ifdef _WIN32
 // one form post; the HTTP status (0: no answer)
 DWORD Post(const std::string& payload) {
     std::string url = Url();
@@ -187,6 +194,15 @@ bool Get(const std::string& url, std::string& body) {
     if (s) WinHttpCloseHandle(s);
     return status == 200 && !body.empty();
 }
+#else
+DWORD Post(const std::string& payload) {
+    std::string form = Field() + "=" + FormEncode(payload);
+    return DWORD(HttpRequest(Url(), &form, nullptr, 0));
+}
+bool Get(const std::string& url, std::string& body) {
+    return HttpRequest(url, nullptr, &body, 16u << 20) == 200 && !body.empty();
+}
+#endif
 
 // the published key list into shader_keys_online.bin when it is new and of this build's layout
 void UpdateKeys() {
@@ -303,8 +319,8 @@ void Run() {
             }
             DWORD status = Post(payload);
             if (status != 200) {
-                LOGR("share: sending %zu new shader%s failed (HTTP %lu), trying again later", pending.size() - done,
-                     pending.size() - done == 1 ? "" : "s", status);
+                LOGR("share: sending %zu new shader%s failed (HTTP %u), trying again later", pending.size() - done,
+                     pending.size() - done == 1 ? "" : "s", unsigned(status));
                 wait = kRetry;
                 break;
             }

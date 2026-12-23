@@ -28,7 +28,13 @@ typedef double __attribute__((aligned(1), may_alias)) x86_f64u;
 // with no override in the game's sources links to its recompiled body
 #define X86_HOST_API
 #define X86_HOST_EXPORT
+#ifdef _WIN32
 #define X86_WEAK_FUNC(name, impl) __pragma(comment(linker, "/alternatename:" #name "=" #impl))
+#else
+// ELF: a weak alias of the body beside it, which an override in the game's sources replaces at link time
+#define X86_WEAK_FUNC(name, impl) \
+    extern "C" __attribute__((weak, alias(#impl))) void name(X86Context& __restrict ctx, uint8_t* base);
+#endif
 #elif defined(X86_GAME_CODE)
 #define X86_HOST_API __declspec(dllimport)
 #define X86_HOST_EXPORT

@@ -21,7 +21,29 @@ set(SDL_RENDER OFF CACHE BOOL "" FORCE)
 set(SDL_GPU OFF CACHE BOOL "" FORCE)
 set(SDL_CAMERA OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(SDL3 GIT_REPOSITORY https://github.com/libsdl-org/SDL.git GIT_TAG release-3.4.16 GIT_SHALLOW TRUE)
-FetchContent_MakeAvailable(zydis tomlplusplus imgui SDL3)
+FetchContent_MakeAvailable(zydis tomlplusplus imgui)
+# building SDL needs X11's and Wayland's development packages; the distribution's own SDL3 needs none
+option(XBE_SYSTEM_SDL3 "Use the system's SDL3 (3.4 or newer)" OFF)
+if(XBE_SYSTEM_SDL3)
+    find_package(SDL3 3.4 REQUIRED CONFIG COMPONENTS SDL3-shared)
+    set(XBE_SDL3 SDL3::SDL3)
+else()
+    FetchContent_MakeAvailable(SDL3)
+    set(XBE_SDL3 SDL3::SDL3-static)
+endif()
+if(NOT WIN32)
+    # D3D11 over Vulkan (runtime/posix): the shaders' compiler, Vulkan's headers and its loader
+    set(ENABLE_HLSL ON CACHE BOOL "" FORCE)
+    set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
+    set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
+    set(ENABLE_SPIRV_TOOLS_INSTALL OFF CACHE BOOL "" FORCE)
+    set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
+    set(GLSLANG_ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(vulkan_headers GIT_REPOSITORY https://github.com/KhronosGroup/Vulkan-Headers.git GIT_TAG v1.4.370 GIT_SHALLOW TRUE)
+    FetchContent_Declare(glslang GIT_REPOSITORY https://github.com/KhronosGroup/glslang.git GIT_TAG 16.7.0 GIT_SHALLOW TRUE)
+    FetchContent_Declare(volk GIT_REPOSITORY https://github.com/zeux/volk.git GIT_TAG 1.4.370 GIT_SHALLOW TRUE SOURCE_SUBDIR none)
+    FetchContent_MakeAvailable(vulkan_headers glslang volk)
+endif()
 
 # external/smaa/SMAA.hlsl as a C array (gpu/smaa.cpp compiles it at run time), remade when the file changes
 set(XBE_SMAA_HLSL ${XBE_SDK_DIR}/external/smaa/SMAA.hlsl)
@@ -53,8 +75,10 @@ set(XBE_IMGUI_SOURCES
     ${imgui_SOURCE_DIR}/imgui_draw.cpp
     ${imgui_SOURCE_DIR}/imgui_tables.cpp
     ${imgui_SOURCE_DIR}/imgui_widgets.cpp
-    ${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp
     ${imgui_SOURCE_DIR}/backends/imgui_impl_dx11.cpp)
+if(WIN32)
+    list(APPEND XBE_IMGUI_SOURCES ${imgui_SOURCE_DIR}/backends/imgui_impl_win32.cpp)
+endif()
 
 # Correctly rounded maths for everything that can change the game's state (runtime/cpu/det_math.h): the same answers
 # on every platform, so Windows, Linux and Android stay in lockstep online (external/core-math/README.md)
@@ -68,8 +92,18 @@ target_include_directories(xbe_core_math PRIVATE ${XBE_SDK_DIR}/external/core-ma
 target_compile_options(xbe_core_math PRIVATE -O2 -ffp-contract=off -w "SHELL:-include xbe_cm_config.h")
 
 file(GLOB XBE_RUNTIME_SOURCES CONFIGURE_DEPENDS ${XBE_SDK_DIR}/runtime/*/*.cpp)
+if(WIN32)
+    list(FILTER XBE_RUNTIME_SOURCES EXCLUDE REGEX "/runtime/posix/")
+else()
+    # these have their own version in runtime/posix
+    list(FILTER XBE_RUNTIME_SOURCES EXCLUDE REGEX
+        "/runtime/(app/(main|splash|handover|system_info|game_code)|audio/xaudio2|gpu/hlsl|kernel/host_file)\\.cpp$")
+    list(APPEND XBE_RUNTIME_SOURCES ${volk_SOURCE_DIR}/volk.c)
+endif()
 # SDL's headers go to the input code alone (it is linked LINK_ONLY)
+if(WIN32)
 set_source_files_properties(${XBE_SDK_DIR}/runtime/core/input.cpp PROPERTIES INCLUDE_DIRECTORIES "${sdl3_SOURCE_DIR}/include")
+endif()
 
 # One executable per recompiled image: the SDK runtime, XBE_HOST_SOURCES shared by every image of the game, and
 # src/<game_dir> hooks only this image has. The image's code goes to <target>.dll beside it, which the executable delay
@@ -85,6 +119,13 @@ function(add_xbe_image target xbe config partitions game_dir)
         list(APPEND GEN_SOURCES ${GEN}/x86_recomp.${i}.cpp)
     endforeach()
     file(GLOB configs CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/config/*.toml ${XBE_SDK_DIR}/xdk/*/*.toml)
+    if(ANDROID)
+        # generated/ comes from a desktop build of the same sources
+        if(NOT EXISTS ${GEN}/x86_func_mapping.cpp)
+            message(FATAL_ERROR "${GEN} is empty: build the desktop version first")
+        endif()
+        add_custom_target(recompile_${target})
+    else()
     add_custom_command(
         OUTPUT ${GEN}/codegen.stamp
         BYPRODUCTS ${GEN_SOURCES} ${GEN}/x86_recomp_shared.h ${GEN}/image_symbols.h ${GEN}/hook_exports.h
@@ -96,6 +137,7 @@ function(add_xbe_image target xbe config partitions game_dir)
         COMMENT "Recompiling ${xbe}"
         VERBATIM)
     add_custom_target(recompile_${target} DEPENDS ${GEN}/codegen.stamp)
+    endif()
     file(GLOB GAME_SOURCES CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/${game_dir}/*.cpp)
     # the xbe's SHA-1: the executable checks the game it finds is the release it was made from
     set(xbe_file ${CMAKE_CURRENT_SOURCE_DIR}/assets/${xbe})
@@ -115,16 +157,49 @@ function(add_xbe_image target xbe config partitions game_dir)
     target_include_directories(${target}_code SYSTEM PRIVATE ${XBE_SDK_DIR}/runtime/cpu/freestanding)
     target_compile_definitions(${target}_code PRIVATE XBE_STATIC_GAME_CODE)
     # -ffp-contract=off: no fused multiply-adds, which arm64 compilers make by default and x86-64 ones don't
-    target_compile_options(${target}_code PRIVATE -fms-compatibility-version=19.40 -O2 -fno-strict-aliasing -nostdinc
-        -nostdinc++ -w -ffp-contract=off)
+    target_compile_options(${target}_code PRIVATE $<$<BOOL:${WIN32}>:-fms-compatibility-version=19.40> -O2
+        -fno-strict-aliasing -nostdinc -nostdinc++ -w -ffp-contract=off)
 
-    add_executable(${target} WIN32 ${XBE_RUNTIME_SOURCES} ${XBE_HOST_SOURCES} ${GAME_SOURCES} ${XBE_IMGUI_SOURCES} ${XBE_HASH}
+    # what makes two builds the same game online, remade with every build
+    set(id_dir ${CMAKE_CURRENT_BINARY_DIR}/generated)
+    add_custom_target(${target}_build_id BYPRODUCTS ${id_dir}/build_id.h
+        COMMAND ${CMAKE_COMMAND} -DROOT=${CMAKE_CURRENT_SOURCE_DIR} -DSDK=${XBE_SDK_DIR} -DOUT=${id_dir}/build_id.h
+                "-DTESTING=$<BOOL:${HR_TESTING}>" -P ${XBE_SDK_DIR}/cmake/build_id.cmake
+        VERBATIM)
+
+    if(ANDROID)
+        add_library(${target} SHARED)  # libmain.so, which SDL's activity loads
+        set_target_properties(${target} PROPERTIES OUTPUT_NAME main)
+        set_target_properties(${target}_code PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    else()
+        add_executable(${target} WIN32)
+    endif()
+    target_sources(${target} PRIVATE ${XBE_RUNTIME_SOURCES} ${XBE_HOST_SOURCES} ${GAME_SOURCES} ${XBE_IMGUI_SOURCES} ${XBE_HASH}
                    $<TARGET_OBJECTS:${target}_code>)
-    add_dependencies(${target} recompile_${target})
+    add_dependencies(${target} recompile_${target} ${target}_build_id)
     target_include_directories(${target} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${XBE_SDK_DIR}/runtime ${GEN})
     target_include_directories(${target} SYSTEM PRIVATE ${imgui_SOURCE_DIR} ${CMAKE_BINARY_DIR}/generated ${XBE_SDK_DIR}/external)
     target_compile_options(${target} PRIVATE -fno-strict-aliasing -ffp-contract=off)
-    target_compile_definitions(${target} PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS XBE_STATIC_GAME_CODE)
+    target_compile_definitions(${target} PRIVATE XBE_STATIC_GAME_CODE)
+    if(NOT WIN32)
+        target_compile_definitions(${target} PRIVATE VK_NO_PROTOTYPES ENABLE_HLSL
+            HR_RESOURCES="${CMAKE_CURRENT_SOURCE_DIR}/resources")
+        target_include_directories(${target} SYSTEM PRIVATE ${XBE_SDK_DIR}/runtime/posix/include
+            ${volk_SOURCE_DIR} ${glslang_SOURCE_DIR} ${vulkan_headers_SOURCE_DIR}/include)
+        target_link_libraries(${target} PRIVATE xbe_core_math tomlplusplus::tomlplusplus ${XBE_SDL3} glslang SPIRV
+            glslang-default-resource-limits ${CMAKE_DL_LIBS})
+        if(ANDROID)
+            target_link_libraries(${target} PRIVATE android log)
+            target_link_options(${target} PRIVATE -g -Wl,-z,max-page-size=16384 -Wl,-u,JNI_OnLoad
+                                -Wl,--wrap=pthread_create)
+            return()
+        endif()
+        target_link_libraries(${target} PRIVATE pthread)
+        # no identical code folding in lld unless asked: every recompiled function keeps an address of its own
+        target_link_options(${target} PRIVATE -fuse-ld=lld -g -rdynamic -Wl,--wrap=pthread_create)
+        return()
+    endif()
+    target_compile_definitions(${target} PRIVATE UNICODE _UNICODE _CRT_SECURE_NO_WARNINGS)
     target_link_libraries(${target} PRIVATE xbe_core_math tomlplusplus::tomlplusplus $<LINK_ONLY:SDL3::SDL3-static> d3d11 dxgi dxguid xaudio2 ole32 windowscodecs dbghelp winmm dwmapi ws2_32)
     # /opt:noicf: every recompiled function keeps an address of its own (the guest address table maps to them)
     target_link_options(${target} PRIVATE -fuse-ld=lld -g -Wl,/opt:noicf)

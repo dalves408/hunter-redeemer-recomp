@@ -15,7 +15,10 @@
 #endif
 #include <windows.h>
 #else
+#include <fcntl.h>
 #include <unistd.h>
+
+#include <cerrno>
 #endif
 #include "xbe/xbe.h"
 
@@ -209,7 +212,27 @@ void Relaunch(const char* exe) {
     ssize_t n = readlink("/proc/self/exe", self, sizeof(self) - 1);
     std::string path = std::string(self, n > 0 ? size_t(n) : 0);
     path = path.substr(0, path.find_last_of('/') + 1) + exe;
-    execl(path.c_str(), path.c_str(), nullptr);
+    std::vector<std::string> args{path};
+    {
+        std::ifstream f("/proc/self/cmdline", std::ios::binary);
+        std::string a;
+        for (bool first = true; std::getline(f, a, '\0'); first = false)
+            if (!first && a != "--relaunched") args.push_back(a);
+    }
+    args.push_back("--relaunched");  // no boot splash again, the same log
+#ifdef __ANDROID__
+    // an app's process is Android's to start
+    app::Restart({args.begin() + 1, args.end()});
+    std::_Exit(0);
+#endif
+    std::vector<char*> argv;
+    for (std::string& a : args) argv.push_back(a.data());
+    argv.push_back(nullptr);
+    // the new game gets none of this one's files, sockets and devices
+    for (int fd = 3; fd < 4096; fd++) fcntl(fd, F_SETFD, FD_CLOEXEC);
+    execv(path.c_str(), argv.data());
+    LOGE("relaunch: cannot start %s (%d)", path.c_str(), errno);
+    logx::Flush();
     std::_Exit(0);
 #endif
 }

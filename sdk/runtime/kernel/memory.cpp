@@ -13,6 +13,7 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace mem {
@@ -85,7 +86,9 @@ bool Commit(uint32_t va, uint32_t size) {
         return false;
     }
 #else
-    if (mprotect(g_base + first, size_t(end - first), PROT_READ | PROT_WRITE)) {
+    // newer phones have host pages of 16 KB: the whole of each that is touched opens
+    const uint64_t host = uint64_t(sysconf(_SC_PAGESIZE)) - 1, open = first & ~host;
+    if (mprotect(g_base + open, size_t(((end + host) & ~host) - open), PROT_READ | PROT_WRITE)) {
         LOGE("memory: commit %08X+%X failed", first, uint32_t(end - first));
         return false;
     }
@@ -102,8 +105,12 @@ void Decommit(uint32_t va, uint32_t size) {
 #ifdef _WIN32
     VirtualFree(g_base + first, size_t(end - first), MEM_DECOMMIT);
 #else
-    madvise(g_base + first, size_t(end - first), MADV_DONTNEED);
-    mprotect(g_base + first, size_t(end - first), PROT_NONE);
+    if (sysconf(_SC_PAGESIZE) == kPage) {
+        madvise(g_base + first, size_t(end - first), MADV_DONTNEED);
+        mprotect(g_base + first, size_t(end - first), PROT_NONE);
+    } else {
+        std::memset(g_base + first, 0, size_t(end - first));  // its neighbours in a larger host page may be in use
+    }
 #endif
     for (uint64_t p = first; p < end; p += kPage) g_committed[size_t(p >> 12)] = 0;
 }

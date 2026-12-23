@@ -1,8 +1,13 @@
 #include "app/memcard.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
+
+#ifndef _WIN32
+#include <windows.h>  // _wfopen
+#endif
 
 #include "app/app.h"
 #include "app/netplay.h"
@@ -31,6 +36,21 @@ bool Take(const std::vector<uint8_t>& b, size_t& at, T& v) {
     return true;
 }
 
+// a file's time in a packed card: 100 ns since 1601, what the Windows build's own clock counts
+#ifdef _WIN32
+int64_t FromHost(fs::file_time_type t) { return t.time_since_epoch().count(); }
+fs::file_time_type ToHost(int64_t t) { return fs::file_time_type(fs::file_time_type::duration(t)); }
+#else
+constexpr int64_t kUnixEpoch = 116444736000000000ll;
+int64_t FromHost(fs::file_time_type t) {
+    auto sys = std::chrono::file_clock::to_sys(t).time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(sys).count() / 100 + kUnixEpoch;
+}
+fs::file_time_type ToHost(int64_t t) {
+    return std::chrono::file_clock::from_sys(std::chrono::sys_time<std::chrono::nanoseconds>(std::chrono::nanoseconds((t - kUnixEpoch) * 100)));
+}
+#endif
+
 }  // namespace
 
 void SetHome(const fs::path& hdd) { g_home = hdd; }
@@ -45,7 +65,7 @@ uint64_t Capacity(const std::string& dir) {
     for (auto it = fs::recursive_directory_iterator(fs::u8path(dir), ec);
          !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
         used += it->is_directory(ec) ? 16384 : (it->file_size(ec) + 16383) / 16384 * 16384;
-    return std::max(kCapacity, (used + (4ull << 20) + 16383) / 16384 * 16384);
+    return std::max<uint64_t>(kCapacity, (used + (4ull << 20) + 16383) / 16384 * 16384);
 }
 
 bool Inserted(int port) { return !Folder(port).empty(); }
@@ -88,7 +108,7 @@ std::vector<uint8_t> Pack(const fs::path& dir) {
         Put(b, i.path.data(), len);
         uint8_t d = i.dir ? 1 : 0;
         Put(b, &d, 1);
-        int64_t t = fs::last_write_time(i.host, ec).time_since_epoch().count();
+        int64_t t = FromHost(fs::last_write_time(i.host, ec));
         Put(b, &t, 8);
         uint64_t size = i.dir ? 0 : fs::file_size(i.host, ec);
         size_t at = b.size();
@@ -140,13 +160,13 @@ bool Unpack(const std::vector<uint8_t>& b, const fs::path& dir) {
                 if (size) std::fwrite(&b[at], 1, size_t(size), f);
                 std::fclose(f);
             }
-            fs::last_write_time(to, fs::file_time_type(fs::file_time_type::duration(t)), ec);
+            fs::last_write_time(to, ToHost(t), ec);
         }
         at += size;
     }
     // the folders' times last (their files changed them), the deepest first
     for (auto it = dirs.rbegin(); it != dirs.rend(); ++it)
-        fs::last_write_time(it->first, fs::file_time_type(fs::file_time_type::duration(it->second)), ec);
+        fs::last_write_time(it->first, ToHost(it->second), ec);
     return true;
 }
 

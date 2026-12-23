@@ -27,7 +27,9 @@
 #include "phone_chat.h"
 #include "phone_page.h"
 
+#ifdef _WIN32
 #pragma comment(lib, "ws2_32.lib")
+#endif
 
 namespace phone {
 

@@ -282,7 +282,11 @@ bool UnitSpace(const fs::path& host, uint64_t& total, uint64_t& used) {
     std::wstring h = host.wstring();
     for (auto& [key, cap] : g_capacity) {
         std::wstring d = g_devices[key].wstring();
+#ifdef _WIN32
         if (h.size() < d.size() || _wcsnicmp(h.c_str(), d.c_str(), d.size()) != 0) continue;
+#else
+        if (h.compare(0, d.size(), d) != 0) continue;
+#endif
         if (h.size() > d.size() && h[d.size()] != L'\\' && h[d.size()] != L'/') continue;
         total = cap / 16384;
         used = 1;  // the root

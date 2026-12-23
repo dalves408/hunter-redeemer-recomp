@@ -8,11 +8,13 @@
 namespace overlay {
 bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* result);
 void Present();
+int Typing();
 void Init();
 }  // namespace overlay
 
 // src/common/test_pad.cpp: XBE_PAD_SCRIPT, controller 1 from a script for testing
 #include "core/input.h"
+#include "touch_pad.h"
 namespace testpad {
 void Pad(int port, input::Pad& p);
 }  // namespace testpad
@@ -30,6 +32,7 @@ static bool MessageHook(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, int
 
 
 static void PadHook(int port, input::Pad& p) {
+    touchpad::Apply(port, p);
     testpad::Pad(port, p);
     mouseaim::Apply(port, p);
 }
@@ -51,6 +54,7 @@ static void LoadMore(const void* table) {
 #ifdef HR_TESTING
     hunter::g_one_hit_kills = t["one_hit_kills"].value_or(false);
 #endif
+    touchpad::g_on = t["touch_controls"].value_or(true);  // Android only
     hunter::g_aim_assist = std::clamp(t["aim_assist"].value_or(0.7f), 0.0f, 1.0f);
 }
 
@@ -58,6 +62,9 @@ static void SaveMore(void* table) {
     auto& t = *static_cast<toml::table*>(table);
 #ifdef HR_TESTING
     if (hunter::g_one_hit_kills) t.insert_or_assign("one_hit_kills", true);
+#endif
+#ifdef __ANDROID__
+    t.insert_or_assign("touch_controls", touchpad::g_on);
 #endif
     t.insert_or_assign("aim_assist", double(std::lround(hunter::g_aim_assist * 10)) / 10);
 }
@@ -84,4 +91,5 @@ const app::GameInfo app::kGame = {
     .rumble = nullptr,                              // changes a rumble before it is set
     .present = overlay::Present,                    // each Swap on the title's thread: the menus pause here
     .four_by_three = true,                          // Redeemer draws 4:3 only: shown 4:3 with bars, never stretched
+    .typing = overlay::Typing,                      // text is being typed: Android shows its keyboard
 };

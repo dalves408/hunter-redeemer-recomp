@@ -153,8 +153,17 @@ struct GameInfo {
     // a game that only draws 4:3: the console reports a 4:3 TV and the frame is shown 4:3 with bars on a wide screen,
     // never stretched
     bool four_by_three = false;
+    int (*typing)() = nullptr;     // window thread: the lower edge of the text being typed, in the window; 0: none
 };
 extern const GameInfo kGame;
+
+#ifndef _WIN32
+#ifdef __ANDROID__
+// opens the app again once this process has ended; without arguments at its set-up screen
+void Restart(const std::vector<std::string>& args);
+#endif
+void PumpWindow();  // window thread: keeps the system's hold on the window while it waits for something else
+#endif
 
 // sleeps out the rest of the frame for the fps cap
 void Pace();

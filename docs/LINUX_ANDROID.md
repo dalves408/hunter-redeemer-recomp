@@ -1,0 +1,100 @@
+# Linux and Android versions: what it takes
+
+Goal: native Linux (x86-64) and Android (arm64) builds with the same features as Windows, using SDL3 for the window, input and audio, and Vulkan for graphics. Windows keeps Direct3D 11.
+
+## Status (2026-12-22)
+
+**Linux runs, with the menus, and plays online with Windows.** Tested on one laptop (Nobara 44, KDE Wayland, Radeon HD 8600M with RADV). Not released.
+
+- How it is built: `sdk/runtime/posix/` holds a small Direct3D 11 layer on Vulkan and small Win32, GDI and GDI+ layers, so the renderer, the menus and the lobby are the same source files as on Windows. HLSL goes through glslang to SPIR-V. SDL3 does the window, input and sound.
+- Checked: intros, menus, first level, F1 menu, quit question, lobby, chat and phone page, keyboard, a virtual gamepad, windowed and full screen, quitting. No Vulkan validation messages.
+- Speed there with the cap off, on battery: about 145 to 250 fps in the first level at 1x.
+- Cross-play, both ways round, menus and combat in the first level: every compared hash equal. The version check is a hash of the sources (`sdk/cmake/build_id.cmake`), the same on each system.
+- Not checked: how it sounds, a real gamepad and vibration, mouse aim, saving and continuing, the texture pack, X11, other GPUs, SteamOS, later levels, more than two PCs.
+- Not made: a package (AppImage), bundled fonts (it uses the system's Noto or Open Sans), a Config program (the F1 menu has the settings).
+
+**Android: runs on a tablet (2026-12-23).** Tested on an onn 100110027 (Android 14, Mali-G57, no BC textures): set-up screen with the system's file picker, intro movies, menus, cutscene and first level at about 55 fps, going away and back, the settings menu and lobby by touch, chat with the system's keyboard, leaving an online game (the app reopens itself), and online play in sync with a Windows PC (10,800 and 7,200 frames; Windows hosting).
+
+- Build: `scripts/build_android.sh` on Linux or WSL (NDK, SDK build tools, a JDK; no Gradle). The recompiled game code is taken from a desktop build.
+- On-screen touch controls (`TouchPad.java`, `src/common/touch_pad.cpp`) act as controller 1. SETTINGS, CONTROLS turns them on or off and opens the editor: drag to move, size 50-200%, show or hide each one, opacity, "Aim stick also attacks", Reset all. The layout is kept in the app's `touch` preferences, on/off in settings.toml (`touch_controls`). They hide in the settings menu and when a controller, keyboard or mouse is used, until the screen is touched. Checked with injected touches and at 20:9, not yet with real thumbs or a camera cut-out.
+- Back, the on-screen menu button, or Back + Start on a pad opens the settings menu.
+- Widescreen fills the screen as on Windows, up to 32:9; checked at 16:10, 20:9 and 21:9. Movies stay 4:3, as on Windows.
+- No geometry shaders on Android: Mali's compiler crashes on one. Points and the wide menus' edges are done in the vertex shader (`PointCornersHlsl`, `EdgeVertexHlsl`).
+- Not checked: controllers and vibration, how the sound sounds, HTTPS through Java, starting a game from the lobby, the tablet as host, saves and Continue, later levels, camera cutouts, other GPUs (Adreno), phones. Texture packs need BC textures, which phones lack.
+
+The rest of this file is the plan as first written.
+
+## What already ports cleanly
+
+- **The game code.** The recompiled game (136 MB of generated C++) is plain portable C++: guest registers in a struct, guest memory through a base pointer, x87 maths done in software with `double`. It has no x86 intrinsics or inline assembly, so it compiles for arm64 as well as x86-64. The game's own Bink video player is part of it, so videos need no extra work.
+- **The renderer sits behind an interface.** `sdk/runtime/gpu/backend.h` defines `gpu::Backend` (Init, Clear, Draw, Copy, Present, Sync, Flush, SetGamma…). D3D11 is one implementation; Vulkan becomes a second one. The Xbox state tracking, texture decoding, vertex conversion and shader generation (`shaders.cpp`, `texture.cpp`, `vertex.cpp`) are shared.
+- **Input** already uses SDL3 gamepads. Settings use toml++. ImGui is already in the build.
+- **Memory** already has a POSIX `mmap` branch next to the Windows one.
+
+## What has to be rewritten or replaced
+
+Counted by Windows-specific references per file:
+
+| Area | Files | Work |
+|---|---|---|
+| **Vulkan renderer** | `gpu/d3d11.cpp` (4,500 lines), `gpu/smaa.cpp`, `gpu/hlsl.cpp`, `gpu/ext.h` | The biggest job: a `gpu::Backend` in Vulkan with the same render targets, copies, readbacks, gamma, render scale, SMAA, texture replacement and background shader builds. |
+| **Shader compiling** | `gpu/hlsl.cpp`, `gpu/shaders.cpp` | Today the generated HLSL goes through Microsoft's d3dcompiler. Vulkan needs SPIR-V: compile the same HLSL with glslang's HLSL front end (builds everywhere, including Android) or DXC (`-spirv`). The shader-key system (HRK1 keys, the shared list, the consent screen, the Google Form upload) carries over; only the cache holds SPIR-V and a Vulkan pipeline cache instead of DXBC. |
+| **Main window and message loop** | `app/main.cpp` | A Win32 window today (ImGui's Win32 backend). Becomes an SDL3 window with ImGui's SDL3 + Vulkan backends. |
+| **Overlay, splash, phone chat, menus' look** | `src/common/overlay.cpp` (1,900 lines), `hunter_ui.cpp`, `phone_chat.cpp`, `app/splash.cpp` | Drawn with GDI into layered windows today. Has to be drawn inside the game window instead (ImGui or textured quads in the renderer), keeping the same look. |
+| **Config.exe** | `src/config/config.cpp` | A Win32 program. On Linux: the same settings as an SDL3 + ImGui window (or the in-game F1 menu only). On Android: an in-app settings screen. |
+| **Networking** | `xdk/xnet.cpp`, `app/lobby.cpp`, `app/netplay.cpp` | Winsock to BSD sockets: mostly mechanical. |
+| **Shader-key upload** | `src/common/shader_share.cpp` | WinHTTP to libcurl (Linux) or SDL/Java HTTPS (Android). |
+| **Game-code loading** | `app/game_code.cpp`, `cpu/dispatch.cpp` | The prebuilt game code is a `.dll` today; becomes a `.so` (bundled in the APK on Android). |
+| **Kernel layer** | `kernel/memory.cpp`, `threads.cpp`, `boot.cpp`, `disc.cpp`, `host_file.cpp`, `xboxkrnl.cpp` | Guest memory: `memfd_create`/`ASharedMemory` + `mmap` for the aliased RAM windows. Threads: pthreads with big stacks. Files: case-insensitive lookup on Linux's case-sensitive file systems. |
+| **Audio** | `audio/xaudio2.cpp` (79 lines) | SDL3 audio stream. The DirectSound emulation above it is portable. |
+| **Mouse aim, test pad, memory card, system info** | `src/common/mouse_aim.cpp` and others | Small Win32 calls each (cursor capture, paths, CPU and GPU name). |
+| **Packaging** | `installer/`, `scripts/build_installer.ps1` | Linux: AppImage or tarball. Android: APK via Gradle + NDK with SDL3's Android activity. |
+
+## The decisions that matter
+
+1. **Cross-play between Windows and Linux/Android: decided yes (2026-12-22).** Online play is lockstep: every PC must compute bit-for-bit the same game. The game's maths calls (`sin`, `cos`, `atan`, `pow`, `sqrt`… in `xdk/crt_math.cpp` and the x87 emulation) go to each platform's C library, and Microsoft's, glibc's and Android's give slightly different answers. ARM compilers also fuse multiply-adds unless told not to. For cross-play, all builds (Windows too) must use one bundled maths library and `-ffp-contract=off`. Without it, Linux plays Linux and Android plays Android, but mixing would desync.
+2. **Android controls.** "Same features" on a phone means a Bluetooth or USB controller works out of the box via SDL3. On-screen touch controls are extra work. Keyboard and mouse aim also work on Android when connected.
+3. **Android settings and game files.** There is no Config.exe or installer: settings move into an in-app screen, and the player copies their extracted disc into the app's folder (or picks it with the system file picker).
+4. **Windows renderer.** Keep D3D11 on Windows. The Vulkan backend can also be switched on in Windows builds, which lets most of it be built and tested on this PC before any Linux or Android hardware is involved.
+
+## Suggested order
+
+1. **Portable platform layer** (memory, threads, files, sockets, HTTP, `.so` loading, SDL3 window and audio), behind the existing interfaces. Windows keeps working the whole time.
+2. **Vulkan backend**, developed and tested on Windows first, compared screen-for-screen against D3D11 with the same saves, captures and the online determinism checks.
+3. **Overlay and menus redrawn inside the game window** (the GDI layered windows go), which Windows can use too.
+4. **Linux build**: CMake preset, case-insensitive files, AppImage, then a test on real Linux and SteamOS (the tester from GitHub issues #1–#4 offered to help).
+5. **Android build**: Gradle + NDK project around the same CMake, SDL3's Android activity, the game code built for arm64, in-app settings, app lifecycle (pause and resume), then tests on real phones and handhelds with Vulkan drivers from Adreno, Mali and others.
+6. **Cross-play**: a Windows ↔ Linux ↔ Android lobby test. The shared maths itself comes earlier (below), so every build is deterministic from its first day.
+
+## Cross-play: how
+
+**Status (2026-12-22): done on Windows, not committed.** CORE-MATH (commit 441f0ee, MIT) is in `sdk/external/core-math`
+and built as `xbe_core_math`; the game code's `std::sin`/`cos`/`tan`/`atan2`/`log2`/`exp2` (`cpu/freestanding/cmath`),
+the CRT maths hooks (`xdk/crt_math.cpp`) and the aim-assist hooks (`src/game/hooks.cpp`) call it through
+`cpu/det_math.h`; everything builds with `-ffp-contract=off`. On x86-64 without FMA, `__builtin_fma` goes to
+`cpu/det_fma.c` (the CPU's FMA when present, else an exact software one: 180 million random and edge cases matched
+the CPU's FMA bit for bit). The library gave bit-identical results through the software FMA, the run-time CPU FMA and
+a native FMA build; Windows' own library differs from it in about 3% of sin results. Online test, this PC hosting and
+champ joining, both on the new build: 15,660 hashes compared, 0 blips, in sync through menus and combat.
+
+
+- **One maths library in every build.** Bundle a correctly rounded maths library (for example CORE-MATH, whose `sin`, `cos`, `atan`, `pow`, `exp`, `log` return the one correctly rounded answer, so they agree everywhere by definition) and route `xdk/crt_math.cpp` and the x87 emulation's transcendental instructions (`fsin`, `fcos`, `fpatan`, `fyl2x`, `f2xm1`…) through it. `sqrt`, `+ − × ÷` and conversions are already exact IEEE everywhere.
+- **No fused multiply-add**: build the game code and runtime with `-ffp-contract=off` on every platform (arm64 compilers fuse by default; x86-64 without `-mfma` doesn't).
+- **Do it first, on Windows.** It changes Windows results slightly, so Windows players on the old and new versions can't play together; the lobby's version check already keeps them apart. Then the existing determinism tools (`det.cpp`, the per-frame checks, `tools/det_compare.py`) prove Windows ↔ Windows still stays in sync before any port exists.
+- **Check other sources of difference** while porting: anything the runtime computes for the game from host state (time, file listings order, thread timing) must already be lockstepped; Linux and Android just get the same checks.
+
+## Rough size
+
+| Part | Size |
+|---|---|
+| Platform layer | medium |
+| Vulkan backend + SPIR-V shaders | large (the D3D11 backend alone is 4,500 lines) |
+| Overlay and menus inside the game window | medium |
+| Linux packaging and testing | small–medium |
+| Android project, lifecycle, settings, testing | large |
+| Cross-play maths | medium, and it touches the Windows build |
+
+## What's needed to test
+
+- A Linux PC or a Steam Deck (or a Linux install on one of the existing PCs).
+- At least one arm64 Android device with Vulkan 1.1+, ideally a Snapdragon (Adreno) one and one Mali one, plus a controller.
