@@ -27,6 +27,7 @@ Goal: native Linux (x86-64) and Android (arm64) builds with the same features as
   - No accelerometer listener (`MainActivity.Surface`): each reading cost a camera service look-up and a log line on this tablet.
   - Tried and left out: Android's normal audio path instead of the low latency one saves about 6% of a core but adds about 75 ms of sound delay.
   - The 30 fps cap in the menu saves about another third of the cycles. The default stays 60.
+- Second tablet (2026-12-23): ECOPAD A30Pro_A, Android 16, Unisoc UMS9230S, Mali-G57, 1280x800 at **55 Hz**. Alone it plays at the screen's 55 fps. Online, waiting for that screen held every player at 55, so there the game runs at 60 and the screen shows the newest frame (`ScreenTooSlow()` in `posix/window.cpp`); in sync with Windows for 7,200 frames.
 - No geometry shaders on Android: Mali's compiler crashes on one. Points and the wide menus' edges are done in the vertex shader (`PointCornersHlsl`, `EdgeVertexHlsl`).
 - Not checked: controllers and vibration, how the sound sounds, HTTPS through Java, starting a game from the lobby, the tablet as host, saves and Continue, later levels, camera cutouts, other GPUs (Adreno), phones. Texture packs need BC textures, which phones lack.
 

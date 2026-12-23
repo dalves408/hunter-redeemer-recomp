@@ -411,11 +411,15 @@ void OpenGameWindow(bool apply) {
     g_open_cv.wait(lock, [] { return g_opened; });
 }
 
+// An online game runs at 60 on every device at once. A screen slower than that (a 55 Hz tablet) must not hold it, and
+// with it everyone else, at its own pace: it then shows the newest frame when it can.
+bool ScreenTooSlow() { return g_refresh && g_refresh < 60 && kernel::sched::On(); }
+
 void Pace() {
     using clock = std::chrono::steady_clock;
     static clock::time_point next = clock::now();
     uint32_t cap = Get().fps_cap;
-    if (cap == kFpsCapRefresh) cap = g_refresh;
+    if (cap == kFpsCapRefresh) cap = ScreenTooSlow() ? 60 : g_refresh.load();
     auto now = clock::now();
     if (!cap) {
         next = now;

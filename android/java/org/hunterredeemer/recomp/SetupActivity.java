@@ -83,7 +83,7 @@ public class SetupActivity extends Activity {
         col.setPadding(pad, pad, pad, pad);
         text(col, "Hunter: The Reckoning - Redeemer", 26);
         text(col, "The game runs from your own copy: choose the disc image (.iso or .xiso) of the USA Xbox disc. "
-                + "It is copied into the app's folder, so you need free space for it. You need a controller to play.", 16);
+                + "It is copied into the app's folder, so you need free space for it. Play with the controls on the screen or a controller.", 16);
         mPick = new Button(this);
         mPick.setText("Choose the disc image");
         mPick.setOnClickListener(v -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)

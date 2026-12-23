@@ -34,6 +34,10 @@
 #include "posix/include/wrl/client.h"
 #include "posix/spirv_blob.h"
 
+namespace app {
+bool ScreenTooSlow();  // posix/window.cpp
+}
+
 using Microsoft::WRL::ComPtr;
 
 namespace d3dvk {
@@ -2628,6 +2632,7 @@ struct Swap final : Com<IDXGISwapChain1> {
     // the back buffer and the menus to the screen
     HRESULT Show(UINT sync) {
         g_menu_unseen = false;
+        if (app::ScreenTooSlow()) sync = 0;
         if (vsync != (sync != 0)) {
             vsync = sync != 0;
             stale = true;
