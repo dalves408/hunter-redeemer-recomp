@@ -249,8 +249,7 @@ struct Voice {
     bool has_gain = false;
     // a mono 3D voice's interaural delay in samples and its recent samples
     float itd = 0;
-    float ear[kEarLength] = {};
-    uint32_t ear_pos = 0;
+    float ear[kEarLength] = {};  // the newest last
     // ADPCM block cache: the block read last and the one read before it, a frame between two blocks reads both
     int64_t block[2] = {-1, -1};
     uint8_t last = 0;  // decoded[last] holds block[last]
@@ -339,20 +338,6 @@ const int16_t* DecodedBlock(Voice& v, int64_t at) {
     v.block[k] = at;
     v.last = k;
     return v.decoded[k];
-}
-
-// sample of channel c at frame f of memory starting at data
-float Sample(Voice& v, uint32_t data, uint32_t f, int c) {
-    c = std::min<int>(c, v.channels - 1);
-    const uint8_t* p = static_cast<const uint8_t*>(HostPtr(data));
-    if (v.tag == 0x69) {
-        int64_t at = int64_t(data) + int64_t(f / 64) * 36 * v.channels;
-        return DecodedBlock(v, at)[(f % 64) * v.channels + c] / 32768.0f;
-    }
-    if (v.bits == 8) return (p[f * v.align + c] - 128) / 128.0f;
-    int16_t s;
-    std::memcpy(&s, p + f * v.align + c * 2, 2);
-    return s / 32768.0f;
 }
 
 void Complete(Voice& v, Packet& pk, uint32_t status) {
@@ -563,8 +548,9 @@ struct Lane {
 };
 
 // the levels the block can hear; one zero at both ends of its ramp adds nothing to the mix
-std::vector<Lane> AudibleLanes(const Gains& from, const Gains& to, uint32_t frames) {
-    std::vector<Lane> lanes;
+const std::vector<Lane>& AudibleLanes(const Gains& from, const Gains& to, uint32_t frames) {
+    static std::vector<Lane> lanes;  // the output thread alone mixes
+    lanes.clear();
     for (uint32_t r = 0; r < kRows; r++) {
         for (uint32_t b = 0; b < kBins; b++) {
             float a = from.bin[r][b];
@@ -575,18 +561,37 @@ std::vector<Lane> AudibleLanes(const Gains& from, const Gains& to, uint32_t fram
     return lanes;
 }
 
-// the voice's recent samples, the ear further from the sound reads them later
-void PushEar(Voice& v, float x) {
-    v.ear[v.ear_pos % kEarLength] = x;
-    v.ear_pos++;
+// An ear's samples: in, with kEarLength earlier ones before it, read delay samples late (none when negative), delay
+// going up by step a sample. A run of samples with the same whole delay at a time, which a compiler makes vectors of.
+void ReadEar(const float* __restrict in, float* __restrict out, uint32_t n, float delay, float step) {
+    for (uint32_t i = 0; i < n;) {
+        const float d = delay + step * float(i);
+        const int32_t whole = d > 0 ? std::min(int32_t(d), int32_t(kEarLength) - 2) : 0;
+        float run = float(n);
+        if (step > 0) run = std::ceil((float(whole + 1) - d) / step);
+        else if (step < 0 && whole > 0) run = std::floor((d - float(whole)) / -step) + 1;
+        const uint32_t m = uint32_t(std::clamp(run, 1.0f, float(n - i)));
+        const float* now = in + i - whole;
+        const float* before = now - 1;
+        const float from = d - float(whole);
+        for (uint32_t k = 0; k < m; k++) {
+            float part = std::min(std::max(from + step * float(int32_t(k)), 0.0f), 1.0f);
+            out[i + k] = now[k] + (before[k] - now[k]) * part;
+        }
+        i += m;
+    }
 }
-float EarAt(const Voice& v, float delay) {
-    float back = std::max(delay, 0.0f);
-    uint32_t whole = uint32_t(back);
-    float part = back - float(whole);
-    float now = v.ear[(v.ear_pos - 1 - whole) % kEarLength];
-    float before = v.ear[(v.ear_pos - 2 - whole) % kEarLength];
-    return now + (before - now) * part;
+
+// a mono 3D voice's two ears from its n samples: the ear further from the sound hears them later
+void PlayEars(Voice& v, const float* in, uint32_t n, float itd_step, float* left, float* right) {
+    static std::vector<float> line;
+    if (line.size() < size_t(n) + kEarLength) line.resize(size_t(n) + kEarLength);
+    std::copy(std::begin(v.ear), std::end(v.ear), line.begin());
+    std::copy(in, in + n, line.begin() + kEarLength);
+    const float first = v.itd + itd_step;
+    ReadEar(&line[kEarLength], left, n, first, itd_step);
+    ReadEar(&line[kEarLength], right, n, -first, -itd_step);
+    std::copy(line.begin() + n, line.begin() + n + kEarLength, std::begin(v.ear));
 }
 
 // a stream goes quiet: the synch hold ends, a started one loses its pause as well
@@ -655,6 +660,140 @@ std::optional<Cursor> BufferFrame(Voice& v) {
     return at;
 }
 
+// the first frame of the voice's memory with no frame after it to go on to, up to which reading needs no cursor
+uint32_t PlainEnd(const Voice& v) {
+    if (v.stream) return FramesOf(v, v.packets.front().size);
+    return FramesOf(v, v.looping ? v.loop_start + v.loop_len : v.play_len);
+}
+
+// samples of one PCM frame
+template <int kBits>
+float PcmAt(const uint8_t* p) {
+    if (kBits == 8) return (*p - 128) / 128.0f;
+    int16_t s;
+    std::memcpy(&s, p, 2);
+    return s / 32768.0f;
+}
+
+// n frames from data at the frames f and the parts t of the way to the next one, each channel of read to its row
+template <int kBits>
+void ReadPcm(const Voice& v, uint32_t data, const uint32_t* f, const float* t, uint32_t n, uint32_t read,
+             uint32_t channels, float* const* rows, uint32_t at) {
+    const uint8_t* p = static_cast<const uint8_t*>(HostPtr(data));
+    const size_t align = v.align;
+    for (uint32_t c = 0; c < channels; c++) {
+        if (!(read >> c & 1)) continue;
+        float* out = rows[c] + at;
+        const uint8_t* q = p + c * (kBits / 8);
+        for (uint32_t i = 0; i < n; i++) {
+            const uint8_t* here = q + f[i] * align;
+            float x = PcmAt<kBits>(here);
+            out[i] = x + (PcmAt<kBits>(here + align) - x) * t[i];
+        }
+    }
+}
+
+void ReadAdpcm(Voice& v, uint32_t data, const uint32_t* f, const float* t, uint32_t n, uint32_t read,
+               uint32_t channels, float* const* rows, uint32_t at) {
+    const int64_t bytes = int64_t(36) * v.channels;
+    uint32_t block = ~0u;
+    const int16_t* now = nullptr;
+    for (uint32_t i = 0; i < n; i++) {
+        uint32_t b = f[i] / 64, k = f[i] % 64;
+        if (b != block) {
+            now = DecodedBlock(v, int64_t(data) + b * bytes);
+            block = b;
+        }
+        const int16_t* here = now + k * v.channels;
+        // the other of the two decoded blocks: now stays where it is
+        const int16_t* next = k < 63 ? here + v.channels : DecodedBlock(v, int64_t(data) + (b + 1) * bytes);
+        for (uint32_t c = 0; c < channels; c++) {
+            if (!(read >> c & 1)) continue;
+            float x = here[c] / 32768.0f;
+            rows[c][at + i] = x + (next[c] / 32768.0f - x) * t[i];
+        }
+    }
+}
+
+// the samples of one frame alone
+void ReadFrame(Voice& v, uint32_t data, uint32_t f, uint32_t read, uint32_t channels, float* const* rows) {
+    const uint8_t* p = static_cast<const uint8_t*>(HostPtr(data));
+    const int16_t* block = nullptr;
+    if (v.tag == 0x69) block = DecodedBlock(v, int64_t(data) + int64_t(f / 64) * 36 * v.channels);
+    for (uint32_t c = 0; c < channels; c++) {
+        if (!(read >> c & 1)) continue;
+        if (block) *rows[c] = block[(f % 64) * v.channels + c] / 32768.0f;
+        else if (v.bits == 8) *rows[c] = PcmAt<8>(p + size_t(f) * v.align + c);
+        else *rows[c] = PcmAt<16>(p + size_t(f) * v.align + c * 2);
+    }
+}
+
+void ReadFrames(Voice& v, uint32_t data, const uint32_t* f, const float* t, uint32_t n, uint32_t read,
+                uint32_t channels, float* const* rows, uint32_t at) {
+    if (v.tag == 0x69) ReadAdpcm(v, data, f, t, n, read, channels, rows, at);
+    else if (v.bits == 8) ReadPcm<8>(v, data, f, t, n, read, channels, rows, at);
+    else ReadPcm<16>(v, data, f, t, n, read, channels, rows, at);
+}
+
+// Plays the voice on by a block: its channels' samples at the output rate, a row each for those in read. Returns the
+// frames played, fewer when it stopped. The position goes up by rate a frame at a time, not by a product: the title sees
+// it, and playing online every machine must come to the same one.
+uint32_t PlayVoice(Voice& v, uint32_t frames, uint32_t read, uint32_t channels, float* const* rows) {
+    static std::vector<uint32_t> f;
+    static std::vector<float> t;
+    if (f.size() < frames) {
+        f.resize(frames);
+        t.resize(frames);
+    }
+    const double rate = double(v.freq ? v.freq : v.rate) / audio::kRate;
+    v.block[v.last ^ 1] = -1;  // the title may have rewritten that block's memory since the last mix
+    uint32_t i = 0;
+    while (i < frames) {
+        std::optional<Cursor> cursor = v.stream ? StreamFrame(v) : BufferFrame(v);
+        if (!cursor) break;
+        // the frames whose next one follows them in memory
+        const uint32_t end = PlainEnd(v);
+        const uint32_t first = i;
+        double pos = v.pos;
+        for (; i < frames; i++) {
+            uint32_t at = uint32_t(pos);
+            if (at + 1 >= end) break;
+            f[i] = at;
+            t[i] = float(pos - at);
+            pos += rate;
+        }
+        v.pos = pos;
+        if (i > first) {
+            if (read) ReadFrames(v, cursor->data, &f[first], &t[first], i - first, read, channels, rows, first);
+            continue;
+        }
+        // the last frame before a loop's start, the next packet or the end
+        if (read) {
+            float x[kMaxChannels], y[kMaxChannels];
+            float* here[kMaxChannels];
+            float* next[kMaxChannels];
+            for (uint32_t c = 0; c < channels; c++) here[c] = &x[c], next[c] = &y[c];
+            ReadFrame(v, cursor->data, cursor->f, read, channels, here);
+            ReadFrame(v, cursor->next_data, cursor->next_f, read, channels, next);
+            float part = float(v.pos - cursor->f);
+            for (uint32_t c = 0; c < channels; c++)
+                if (read >> c & 1) rows[c][i] = x[c] + (y[c] - x[c]) * part;
+        }
+        v.pos += rate;
+        i++;
+    }
+    return i;
+}
+
+// a row of samples for each channel and ear, kept between blocks
+float* const* MixRows(uint32_t frames) {
+    static std::vector<float> samples;
+    static float* rows[kRows];
+    if (samples.size() < size_t(frames) * kRows) samples.resize(size_t(frames) * kRows);
+    for (uint32_t r = 0; r < kRows; r++) rows[r] = &samples[size_t(r) * frames];
+    return rows;
+}
+
 Voice* Find(uint32_t obj);
 
 // adds a voice that plays into a submix to the submix's input, at its volume (and headroom) ramped across the block:
@@ -665,26 +804,18 @@ void SendVoice(Voice& v, Voice& to, uint32_t frames) {
     float target = v.volume * v.headroom;
     float level = v.sent < 0 ? target : v.sent;
     float step = (target - level) / float(frames);
-    double rate = double(v.freq ? v.freq : v.rate) / audio::kRate;
-    v.block[v.last ^ 1] = -1;
-    for (uint32_t i = 0; i < frames; i++) {
-        std::optional<Cursor> cursor = v.stream ? StreamFrame(v) : BufferFrame(v);
-        if (!cursor) break;
-        float t = float(v.pos - cursor->f);
-        level += step;
-        float* frame = to.in.data() + size_t(i) * out;
-        for (uint32_t c = 0; c < channels; c++) {
-            float x = Sample(v, cursor->data, cursor->f, int(c));
-            x += (Sample(v, cursor->next_data, cursor->next_f, int(c)) - x) * t;
-            if (out == 1) frame[0] += x * level / float(channels);  // a mono submix takes the channels' mean
-            else frame[c % out] += x * level;
-        }
-        v.pos += rate;
+    float* const* rows = MixRows(frames);
+    bool heard = level != 0 || target != 0;
+    uint32_t n = PlayVoice(v, frames, heard ? (1u << channels) - 1 : 0, channels, rows);
+    for (uint32_t c = 0; heard && c < channels; c++) {
+        float* in = to.in.data() + (out == 1 ? 0 : c % out);
+        float scale = out == 1 ? 1 / float(channels) : 1;  // a mono submix takes the channels' mean
+        for (uint32_t i = 0; i < n; i++) in[size_t(i) * out] += rows[c][i] * (level + step * float(i + 1)) * scale;
     }
     v.sent = target;
 }
 
-// adds the voice to the bins, frames of kBins interleaved, its levels ramped across the block
+// adds the voice to the bins, a run of frames each, its levels ramped across the block
 void MixVoice(Voice& v, float* bins, uint32_t frames) {
     Place at = Locate(v);
     Gains target = Levels(v, at);
@@ -694,7 +825,7 @@ void MixVoice(Voice& v, float* bins, uint32_t frames) {
         v.itd = itd;
     }
     v.has_gain = true;
-    std::vector<Lane> lanes = AudibleLanes(v.gain, target, frames);
+    const std::vector<Lane>& lanes = AudibleLanes(v.gain, target, frames);
     bool ears = at.on && v.channels == 1;
     float itd_step = (itd - v.itd) / float(frames);
     uint32_t channels = std::min<uint32_t>(v.channels, kMaxChannels);
@@ -702,34 +833,34 @@ void MixVoice(Voice& v, float* bins, uint32_t frames) {
     for (const Lane& lane : lanes) {
         if (lane.row < kMaxChannels) read |= 1u << lane.row;
     }
-    double rate = double(v.freq ? v.freq : v.rate) / audio::kRate;
-    v.block[v.last ^ 1] = -1;  // the title may have rewritten that block's memory since the last mix
-    for (uint32_t i = 0; i < frames; i++) {
-        float row[kRows] = {};
-        if (v.mixin) {  // a submix plays its input, already at the output rate
-            for (uint32_t c = 0; c < channels; c++) row[c] = v.in[size_t(i) * v.channels + c];
+    if (lanes.empty()) read = 0;  // not heard: only its position moves
+    float* const* rows = MixRows(frames);
+    uint32_t n = frames;
+    if (v.mixin) {  // a submix plays its input, already at the output rate
+        for (uint32_t c = 0; c < channels; c++) {
+            if (!(read >> c & 1)) continue;
+            for (uint32_t i = 0; i < frames; i++) rows[c][i] = v.in[size_t(i) * v.channels + c];
+        }
+        double rate = double(v.freq ? v.freq : v.rate) / audio::kRate;
+        if (rate == 1 && v.pos == std::floor(v.pos)) v.pos += frames;  // exact, as frame by frame
+        else for (uint32_t i = 0; i < frames; i++) v.pos += rate;
+    } else {
+        n = PlayVoice(v, frames, read, channels, rows);
+    }
+    if (ears && read) {
+        PlayEars(v, rows[0], n, itd_step, rows[kLeftEar], rows[kRightEar]);
+    } else if (ears) {
+        std::fill(std::begin(v.ear), std::end(v.ear), 0.0f);  // it fades in from silence again
+    }
+    for (const Lane& lane : lanes) {
+        const float* __restrict in = rows[lane.row];
+        float* __restrict to = bins + size_t(lane.bin) * frames;
+        const float gain = lane.gain, step = lane.step;
+        if (step == 0) {
+            for (uint32_t i = 0; i < n; i++) to[i] += in[i] * gain;
         } else {
-            std::optional<Cursor> cursor = v.stream ? StreamFrame(v) : BufferFrame(v);
-            if (!cursor) break;
-            float t = float(v.pos - cursor->f);
-            for (uint32_t c = 0; c < channels; c++) {
-                if (!(read >> c & 1)) continue;
-                float x = Sample(v, cursor->data, cursor->f, int(c));
-                row[c] = x + (Sample(v, cursor->next_data, cursor->next_f, int(c)) - x) * t;
-            }
+            for (uint32_t i = 0; i < n; i++) to[i] += in[i] * (gain + step * float(int32_t(i + 1)));
         }
-        if (ears) {
-            v.itd += itd_step;
-            PushEar(v, row[0]);
-            row[kLeftEar] = EarAt(v, v.itd);
-            row[kRightEar] = EarAt(v, -v.itd);
-        }
-        float* frame = bins + size_t(i) * kBins;
-        for (Lane& lane : lanes) {
-            lane.gain += lane.step;
-            frame[lane.bin] += row[lane.row] * lane.gain;
-        }
-        v.pos += rate;
     }
     v.gain = target;
     v.itd = itd;
@@ -799,10 +930,11 @@ void Render(float* out, uint32_t frames) {
         if (v.mixin && !v.paused) MixVoice(v, bins.data(), frames);
     }
     if (dsp::Loaded()) dsp::Run(bins.data(), frames);
+    const float *left = &bins[kFrontLeft * frames], *right = &bins[kFrontRight * frames], *centre = &bins[kCentre * frames];
+    const float *back_left = &bins[kBackLeft * frames], *back_right = &bins[kBackRight * frames];
     for (uint32_t i = 0; i < frames; i++) {
-        const float* b = &bins[size_t(i) * kBins];
-        out[i * 2] = std::clamp(b[kFrontLeft] + kFold * (b[kCentre] + b[kBackLeft]), -1.0f, 1.0f);
-        out[i * 2 + 1] = std::clamp(b[kFrontRight] + kFold * (b[kCentre] + b[kBackRight]), -1.0f, 1.0f);
+        out[i * 2] = std::clamp(left[i] + kFold * (centre[i] + back_left[i]), -1.0f, 1.0f);
+        out[i * 2 + 1] = std::clamp(right[i] + kFold * (centre[i] + back_right[i]), -1.0f, 1.0f);
     }
 }
 

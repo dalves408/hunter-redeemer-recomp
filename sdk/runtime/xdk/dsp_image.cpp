@@ -113,10 +113,15 @@ struct Reverb {
         std::vector<float> s;
         uint32_t w = 0;
         // a delay of the whole line reads its oldest sample
-        float At(uint32_t delay) const { return s[(w + s.size() - delay % s.size()) % s.size()]; }
+        float At(uint32_t delay) const {
+            uint32_t n = uint32_t(s.size());
+            if (delay >= n) delay %= n;
+            uint32_t i = w >= delay ? w - delay : w + n - delay;
+            return s[i];
+        }
         void Put(float x) {
             s[w] = x;
-            w = (w + 1) % uint32_t(s.size());
+            if (++w == s.size()) w = 0;
         }
     };
     struct Params {
@@ -301,6 +306,8 @@ struct Effect {
 
 std::vector<Effect> g_effects;
 std::map<uint32_t, Buffer> g_x;  // X memory buffers by address, as the effects name them
+constexpr uint32_t kFound = 0x2000;
+Buffer* g_found[kFound] = {};    // where g_x keeps the ones asked for before
 Reverb g_reverb;                 // the image's I3DL2 reverb, driven by SetI3DL2Listener
 int32_t g_reverb_index = -1;
 
@@ -309,7 +316,10 @@ uint32_t Word(const Effect& e, uint32_t i) { return R32(e.state + i * 4) & 0xFFF
 // the buffer at an X memory address; a bin's write address is its read address
 Buffer& At(uint32_t address) {
     if (address >= kBinWrite && address < kBinRead) address += kBinRead - kBinWrite;
-    return g_x[address];
+    if (address >= kFound) return g_x[address];
+    Buffer*& found = g_found[address];
+    if (!found) found = &g_x[address];
+    return *found;
 }
 Buffer& Pointer(const Effect& e, uint32_t i) { return At(Word(e, kFirstPointer + i)); }
 
@@ -413,6 +423,7 @@ uint32_t U32(const std::vector<uint8_t>& img, size_t at) {
 void Load(const std::vector<uint8_t>& img, size_t table, const std::vector<uint32_t>& states, int32_t reverb) {
     g_effects.clear();
     g_x.clear();
+    std::fill(std::begin(g_found), std::end(g_found), nullptr);
     g_reverb = Reverb();
     g_reverb_index = reverb;
     uint32_t count = uint32_t(states.size());
@@ -446,16 +457,16 @@ void SetListener(const float* p) { g_reverb.Set(p); }
 void Run(float* bins, uint32_t frames) {
     for (uint32_t start = 0; start < frames; start += kFrame) {
         uint32_t n = std::min(kFrame, frames - start);
-        float* frame = bins + size_t(start) * kBins;
         // the voice processor writes every bin fresh each frame
         for (uint32_t b = 0; b < kBins; b++) {
             Buffer& bin = At(kBinRead + b * kBinStride);
-            for (uint32_t i = 0; i < n; i++) bin[i] = Limit(frame[i * kBins + b]);
+            const float* from = bins + size_t(b) * frames + start;
+            for (uint32_t i = 0; i < n; i++) bin[i] = Limit(from[i]);
         }
         for (uint32_t k = 0; k < g_effects.size(); k++) RunEffect(g_effects[k], k, n);
         for (uint32_t b = 0; b < kSpeakers; b++) {
             const Buffer& bin = At(kBinRead + b * kBinStride);
-            for (uint32_t i = 0; i < n; i++) frame[i * kBins + b] = bin[i];
+            std::copy(bin.begin(), bin.begin() + n, bins + size_t(b) * frames + start);
         }
     }
 }

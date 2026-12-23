@@ -14,6 +14,10 @@
 #include <dxgi1_6.h>
 #include <wrl/client.h>
 
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
+
 #include <algorithm>
 #include <bit>
 #include <array>
@@ -52,6 +56,11 @@ using Microsoft::WRL::ComPtr;
 #ifndef _WIN32
 namespace d3dvk {
 bool HasGeometryShaders();  // posix/d3d11_vk.cpp
+// the immediate context kept to this thread for as long as it lives, its calls then not locking one by one
+struct HoldContext {
+    HoldContext();
+    ~HoldContext();
+};
 }
 #endif
 
@@ -294,15 +303,43 @@ constexpr uint32_t kSigWholeMax = 65536;
 constexpr uint32_t kSigSamples = 64;
 constexpr uint32_t kSigSampleBytes = 64;
 
+// Change checks only, never kept or compared between runs: of every texture drawn, every frame
+uint64_t SigHash(const uint8_t* p, size_t n, uint64_t h) {
+#ifdef __aarch64__
+    // 64 bytes a step: the 128 bit multiply Hash is made of takes these cores several cycles for 16
+    if (n >= 64) {
+        const uint32x4_t kStep = vdupq_n_u32(0x9E3779B1u);
+        uint64x2_t acc[4] = {vdupq_n_u64(h), vdupq_n_u64(h ^ 0x9E3779B97F4A7C15ull), vdupq_n_u64(~h),
+                             vdupq_n_u64(h ^ 0xE7037ED1A0B428DBull)};
+        uint32x4_t key = {0xB8FE6C39u, 0x23A44BBEu, 0x7C01812Cu, 0xF721AD1Cu};
+        size_t i = 0;
+        for (; i + 64 <= n; i += 64) {
+            for (int k = 0; k < 4; k++) {
+                uint32x4_t v = vreinterpretq_u32_u8(vld1q_u8(p + i + k * 16));
+                uint32x4_t x = veorq_u32(v, key);
+                acc[k] = vaddq_u64(acc[k], vreinterpretq_u64_u32(vextq_u32(v, v, 2)));
+                acc[k] = vmlal_u32(acc[k], vmovn_u64(vreinterpretq_u64_u32(x)), vshrn_n_u64(vreinterpretq_u64_u32(x), 32));
+            }
+            key = vaddq_u32(key, kStep);  // the same bytes elsewhere count differently
+        }
+        h = Hash(acc, sizeof(acc), h);
+        p += i;
+        n -= i;
+        if (!n) return h;
+    }
+#endif
+    return Hash(p, n, h);
+}
+
 uint64_t MemSig(uint32_t data, uint32_t total) {
     const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(data));
     uint64_t sig = Hash(&total, sizeof(total));
     g_perf.sigs++;
     g_perf.sig_bytes += total <= kSigWholeMax ? total : kSigSamples * kSigSampleBytes;
-    if (total <= kSigWholeMax) return Hash(p, total, sig);
+    if (total <= kSigWholeMax) return SigHash(p, total, sig);
     for (uint32_t i = 0; i < kSigSamples; i++) {
         const uint8_t* sample = p + uint64_t(total - kSigSampleBytes) * i / (kSigSamples - 1);
-        sig = Hash(sample, kSigSampleBytes, sig);
+        sig = SigHash(sample, kSigSampleBytes, sig);
     }
     return sig;
 }
@@ -630,6 +667,8 @@ private:
     void ApplyPipeline(const State& s, const Pipeline* p);
     void UpdateTargetUsed(uint32_t data);
     void DrawGeometry(const Assembled& a);
+    uint8_t* RingSpace(Ring& r, uint32_t bytes, uint32_t& offset, bool& wrapped);
+    ID3D11Buffer* Vertices(const Assembled& a, uint32_t i, uint32_t& offset);
     void DrawEdgeGeometry(const Assembled& a);
     // visibility tests
     ID3D11Query* BeginCountedDraw(const State& s);
@@ -718,6 +757,18 @@ private:
     ComPtr<IDXGISwapChain1> swap_;
     ComPtr<ID3D11RenderTargetView> bb_rtv_;
     Ring vring_;
+    // vertices drawn again unchanged (Vertices): their bytes' hash and where in the kept ring they are
+    struct KeptVertices {
+        uint64_t sig = 0;
+        uint32_t ring = 0;  // kept_ring_ when they were written, 0: not kept
+        uint32_t offset = 0;
+        int changes = 0;    // times in a row they were not the same
+        int skipped = 0;
+    };
+    static constexpr int kChanging = 4, kLookAgain = 30;
+    std::unordered_map<uint64_t, KeptVertices> kept_;
+    Ring kept_vertices_;
+    uint32_t kept_ring_ = 1;  // counts up each time the ring starts over
     Ring iring_;
     std::vector<ComPtr<ID3D11Buffer>> overflow_;  // draws too big for a ring, this frame
     ComPtr<ID3D11Buffer> cb_vsc_;
@@ -958,6 +1009,9 @@ void D3D11Backend::CreateFixedObjects() {
         r.used = size;  // the first write discards
     };
     ring(vring_, kVertexRing, D3D11_BIND_VERTEX_BUFFER);
+#ifndef _WIN32
+    ring(kept_vertices_, kVertexRing / 2, D3D11_BIND_VERTEX_BUFFER);
+#endif
     ring(iring_, kIndexRing, D3D11_BIND_INDEX_BUFFER);
     auto cb = [&](ComPtr<ID3D11Buffer>& b, size_t bytes) {
         D3D11_BUFFER_DESC bd{UINT((bytes + 15) & ~size_t(15)), D3D11_USAGE_DYNAMIC, D3D11_BIND_CONSTANT_BUFFER,
@@ -2358,9 +2412,11 @@ ID3D11ShaderResourceView* D3D11Backend::BindGuestTexture(const State& s, int sta
         tx.frame = presents_ + 1;
         tx.palette = palette.hash;
         const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
-        auto perf_t = PerfClock::now();
-        uint64_t sig = MemSig(d.data, total) ^ DirtyEpoch(d.data) ^ palette.hash;
-        g_perf.sig += PerfMs(perf_t);
+        uint64_t sig;
+        {
+            PerfScope perf_sig{g_perf.sig};
+            sig = MemSig(d.data, total) ^ DirtyEpoch(d.data) ^ palette.hash;
+        }
         if (sig != tx.sig || !same) {
             PerfScope perf_up{g_perf.texup};
             g_perf.texups++;
@@ -2786,12 +2842,9 @@ void D3D11Backend::FillTextureConstants(const State& s, const DrawShaders& sh, c
     }
 }
 
-void MatMul(const float* x, const float* y, float* o) {
-    for (int r = 0; r < 4; r++) {
-        for (int col = 0; col < 4; col++) {
-            o[r * 4 + col] = x[r * 4] * y[col] + x[r * 4 + 1] * y[4 + col] + x[r * 4 + 2] * y[8 + col] +
-                             x[r * 4 + 3] * y[12 + col];
-        }
+void MatMul(const float* __restrict x, const float* __restrict y, float* __restrict o) {
+    for (int r = 0; r < 4; r++, x += 4, o += 4) {
+        for (int col = 0; col < 4; col++) o[col] = x[0] * y[col] + x[1] * y[4 + col] + x[2] * y[8 + col] + x[3] * y[12 + col];
     }
 }
 
@@ -3025,11 +3078,10 @@ constexpr int kVsConstantBias = 96;
 
 void D3D11Backend::CaptureInputs(const State& s, const Assembled& a, const DrawConstants& c) {
     fprintf(cap_, "\n     verts");
-    uint32_t n = 0;
-    for (int r = 0; r < 16; r++) n += (a.regs >> r) & 1;
-    for (size_t v = 0; v < std::min<size_t>(4, n ? a.vertices.size() / (n * 4) : 0); v++) {
+    uint32_t n = a.vertices.empty() ? 0 : a.buffers[0].stride / 4;  // dwords of a repacked vertex, shown as floats
+    for (size_t v = 0; v < std::min<size_t>(4, n ? a.vertices.size() / n : 0); v++) {
         fprintf(cap_, " [");
-        for (uint32_t k = 0; k < n * 4; k++) fprintf(cap_, " %g", a.vertices[v * n * 4 + k]);
+        for (uint32_t k = 0; k < n; k++) fprintf(cap_, " %g", a.vertices[v * n + k]);
         fprintf(cap_, " ]");
     }
     for (int r = 0; r < kVsConstants; r++) {
@@ -3103,7 +3155,7 @@ bool UnitTexcoords(const Assembled& a) {
     constexpr float kLo = -1e-4f;
     constexpr float kHi = 1.0001f;
     constexpr uint32_t kSmallDrawVertices = 4096;  // most vertices a small draw has
-    if (!a.vertices.empty() || !a.vertex_count || a.vertex_count > kSmallDrawVertices) return false;
+    if (a.repacked || !a.vertex_count || a.vertex_count > kSmallDrawVertices) return false;
     bool any = false;
     for (int r = 0; r < 16; r++) {
         const VertexElement& e = a.elements[size_t(r)];
@@ -3250,15 +3302,104 @@ void D3D11Backend::DrawEdgeGeometry(const Assembled& a) {
     ctx_->Draw(UINT(order.size()), 0);
 }
 
+// bytes in the dynamic vertex ring to write to, null when the draw is larger than the ring
+uint8_t* D3D11Backend::RingSpace(Ring& r, uint32_t bytes, uint32_t& offset, bool& wrapped) {
+    wrapped = false;
+    uint32_t o = (r.used + 15) & ~15u;
+    if (bytes > r.size) return nullptr;
+    if (o + bytes > r.size) {
+        o = 0;
+        wrapped = true;
+    }
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (FAILED(ctx_->Map(r.buf.Get(), 0, wrapped ? D3D11_MAP_WRITE_DISCARD : D3D11_MAP_WRITE_NO_OVERWRITE, 0, &m)))
+        return nullptr;
+    ctx_->Unmap(r.buf.Get(), 0);  // stays mapped: only used where the GPU's memory is the CPU's
+    g_perf.upload += bytes;
+    r.used = o + bytes;
+    offset = o;
+    return static_cast<uint8_t*>(m.pData) + o;
+}
+
+// buffer i's vertices where the GPU reads them. Away from Windows, where the GPU mostly shares the CPU's memory and
+// battery counts, vertices the title draws again unchanged stay where they are: a hash of their bytes, a fraction of
+// the work of repacking and copying them, tells.
+ID3D11Buffer* D3D11Backend::Vertices(const Assembled& a, uint32_t i, uint32_t& offset) {
+    const VertexBuffer& b = a.buffers[i];
+#ifndef _WIN32
+    auto write = [&](Ring& r, bool& wrapped) -> bool {
+        uint8_t* to = RingSpace(r, b.bytes, offset, wrapped);
+        if (!to) return false;
+        if (b.src) {
+            std::memcpy(to, b.src, b.bytes);
+            return true;
+        }
+        // a piece at a time through the cache: the GPU's memory is slow to write in small steps
+        alignas(16) uint8_t piece[4096];
+        uint32_t step = std::max<uint32_t>(sizeof(piece) / b.stride, 1);
+        if (b.stride > sizeof(piece)) return false;
+        for (uint32_t v = 0; v < a.vertex_count; v += step) {
+            uint32_t n = std::min(step, a.vertex_count - v);
+            PackVertices(a, v, n, piece);
+            std::memcpy(to + size_t(v) * b.stride, piece, size_t(n) * b.stride);
+        }
+        return true;
+    };
+    bool wrapped;
+    constexpr uint32_t kSmall = 256;  // bytes: copied sooner than looked up
+    bool guest = !b.src || (!a.repacked && a.gathered[i].data() != b.src);
+    if (guest && b.bytes >= kSmall) {
+        uint64_t key = uint64_t(b.bytes) << 32 | b.stride;
+        if (!b.src) {
+            for (uint32_t k = 0; k < a.packing_count; k++) {
+                const PackedInput& in = a.packing[k];
+                const uint64_t part[3] = {uint64_t(uintptr_t(in.src)), uint64_t(in.stride) << 32 | in.type, in.offset};
+                key = Hash(part, sizeof(part), key);
+            }
+        } else {
+            uint64_t part = uint64_t(uintptr_t(b.src));
+            key = Hash(&part, sizeof(part), key);
+        }
+        if (kept_.size() > 32768) kept_.clear();  // places the title no longer draws from
+        KeptVertices& kept = kept_[key];
+        // vertices that change every time (skinned on the CPU) are looked at only now and then
+        if (kept.changes < kChanging || ++kept.skipped >= kLookAgain) {
+            kept.skipped = 0;
+            uint64_t sig = key;
+            if (b.src) sig = SigHash(b.src, b.bytes, sig);
+            for (uint32_t k = 0; !b.src && k < a.packed_from_count; k++)
+                sig = SigHash(a.packed_from[k].src, a.packed_from[k].bytes, sig);
+            bool same = kept.sig == sig;
+            if (same && kept.ring == kept_ring_) {
+                offset = kept.offset;
+                return kept_vertices_.buf.Get();
+            }
+            kept.sig = sig;
+            kept.ring = 0;
+            kept.changes = same ? 0 : std::min(kept.changes + 1, kChanging);
+            if (same && write(kept_vertices_, wrapped)) {  // the second time: kept from here on
+                if (wrapped) kept_ring_++;  // everything kept before is gone
+                kept.ring = kept_ring_;
+                kept.offset = offset;
+                return kept_vertices_.buf.Get();
+            }
+        }
+    }
+    if (write(vring_, wrapped)) return vring_.buf.Get();
+#endif
+    if (!b.src) MakeVertices(const_cast<Assembled&>(a));
+    return RingWrite(vring_, b.src, b.bytes, 16, offset);
+}
+
 void D3D11Backend::DrawGeometry(const Assembled& a) {
     ID3D11Buffer* bufs[16] = {};
     UINT strides[16] = {};
     UINT offsets[16] = {};
     for (uint32_t i = 0; i < a.buffer_count; i++) {
         const VertexBuffer& b = a.buffers[i];
-        if (!b.src || !b.bytes) continue;
+        if (!b.bytes || (!b.src && !a.repacked)) continue;
         uint32_t off;
-        bufs[i] = RingWrite(vring_, b.src, b.bytes, 16, off);
+        bufs[i] = Vertices(a, i, off);
         strides[i] = b.stride;
         offsets[i] = off;
     }
@@ -3307,7 +3448,7 @@ bool D3D11Backend::AssembleDraw(const State& s, uint32_t prim, uint32_t start, u
         assembled = Assemble(s, prim, start, count, indices, a);
     }
     g_perf.verts += a.vertex_count;
-    g_perf.raw += a.vertices.empty();
+    g_perf.raw += !a.repacked;
     return assembled;
 }
 
@@ -3465,6 +3606,9 @@ void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     k.edge = edge_draw_;
     const Pipeline* pso = EnsurePipeline(k, sh);
     if (!pso) return;
+#ifndef _WIN32
+    d3dvk::HoldContext hold;  // nothing from here on waits for another thread
+#endif
     if (ext_) binds_ = {};  // the extension may set anything
     ApplyPipeline(s, pso);
 
@@ -3481,6 +3625,7 @@ void D3D11Backend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t 
     UploadConstants(s, sh, k, stages, size, c);
     if (ext_) binds_ = {};
 
+    if (cap_ || sh.edge) MakeVertices(a);
     if (cap_) {
         CaptureDraw(s, prim, count, k, c, stages);
         if (count <= kQuadVertices) CaptureInputs(s, a, c);
@@ -4225,15 +4370,15 @@ void LogPerf() {
     Perf& p = g_perf;
     double n = double(perf_frames);
     double host = p.draw + p.clear + p.copy + p.present + p.sync;
-    LOGI("perf: %.1f fps %.2f ms/frame | host %.2f (draw %.2f: assemble %.2f bind %.2f [check %.2f, upload %.2f] "
+    LOGR("perf: %.1f fps %.2f ms/frame | host %.2f (draw %.2f: assemble %.2f bind %.2f [check %.2f, upload %.2f] "
          "compile %.2f; clear %.2f copy %.2f sync %.2f present %.2f [swap %.2f]) other %.2f",
          n * 1000.0 / el, el / n, host / n, p.draw / n, p.assemble / n, p.bind / n, p.sig / n, p.texup / n,
          p.compile / n, p.clear / n, p.copy / n, p.sync / n, p.present / n, p.swap / n, (el - host) / n);
-    LOGI("perf: title thread per frame: recording %.2f ms, waiting %.2f ms (%.1f waits) | read-backs waited for: "
+    LOGR("perf: title thread per frame: recording %.2f ms, waiting %.2f ms (%.1f waits) | read-backs waited for: "
          "%.1f lock, %.1f NOOVERWRITE",
          g_perf_capture_ns.exchange(0) / n / 1e6, g_perf_wait_ns.exchange(0) / n / 1e6, g_perf_waits.exchange(0) / n,
          g_perf_sync_block.exchange(0) / n, g_perf_sync_late.exchange(0) / n);
-    LOGI("perf: per frame %.0f draws (%.0f raw) %.0fk verts %.1f MB upload %.1f overflow | %.1f tex uploads %.2f MB, "
+    LOGR("perf: per frame %.0f draws (%.0f raw) %.0fk verts %.1f MB upload %.1f overflow | %.1f tex uploads %.2f MB, "
          "%.1f new tex, %.1f new targets, %.1f target uploads, %.1f shrinks, %.1f read-backs %.1f late | %llu shaders "
          "%llu pipelines this second",
          p.draws / n, p.raw / n, p.verts / n / 1000.0, p.upload / n / 1048576.0, p.overflow / n, p.texups / n,
@@ -4346,9 +4491,10 @@ void D3D11Backend::Present(const Surface& front) {
     DrawFrame(t);
     DeliverReports();
     bool vsync = app::Get().vsync;
-    auto perf_swap = PerfClock::now();
-    swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
-    g_perf.swap += PerfMs(perf_swap);
+    {
+        PerfScope perf_swap{g_perf.swap};
+        swap_->Present(vsync ? 1 : 0, !vsync && tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
+    }
     // the flip model unbinds the back buffer
     bound_rt_ = bound_ds_ = nullptr;
     binds_ = {};
@@ -4378,7 +4524,13 @@ void D3D11Backend::WaitGpuFrame(uint64_t n) {
     }
     if (!q) return;
     BOOL done = FALSE;
-    while (ctx_->GetData(q.Get(), &done, sizeof(done), 0) == S_FALSE) std::this_thread::yield();
+    while (ctx_->GetData(q.Get(), &done, sizeof(done), 0) == S_FALSE) {
+#ifdef __ANDROID__
+        std::this_thread::sleep_for(std::chrono::microseconds(200));  // a core kept busy here costs battery
+#else
+        std::this_thread::yield();
+#endif
+    }
 }
 
 void D3D11Backend::ApplySettings() {

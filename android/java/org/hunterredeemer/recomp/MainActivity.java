@@ -1,5 +1,6 @@
 package org.hunterredeemer.recomp;
 
+import android.content.Context;
 import android.content.Intent;
 import android.net.wifi.WifiManager;
 import android.os.Bundle;
@@ -15,6 +16,7 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.ByteBuffer;
 import org.libsdl.app.SDLActivity;
+import org.libsdl.app.SDLSurface;
 
 /* The game. The native side (sdk/runtime/posix/window.cpp, http.cpp) calls restart and request. */
 public class MainActivity extends SDLActivity {
@@ -31,6 +33,17 @@ public class MainActivity extends SDLActivity {
         String[] a = getIntent().getStringArrayExtra(EXTRA_ARGS);
         return a != null ? a : new String[0];
     }
+
+    /* SDL's surface without the accelerometer: the game has no use for it, and it wakes the app all the time */
+    private static class Surface extends SDLSurface {
+        Surface(Context context) { super(context); }
+
+        @Override
+        protected void enableSensor(int type, boolean enabled) {}
+    }
+
+    @Override
+    protected SDLSurface createSDLSurface(Context context) { return new Surface(context); }
 
     @Override
     protected void onCreate(Bundle state) {

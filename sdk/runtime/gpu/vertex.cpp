@@ -187,6 +187,8 @@ void ResetAssembled(Assembled& out) {
     out.draw_count = 0;
     out.index_count = 0;
     out.base_vertex = 0;
+    out.repacked = false;
+    out.packing_count = out.packed_from_count = 0;
 }
 
 // the draw as Assemble got it, plus the vertex range it reads
@@ -377,37 +379,128 @@ bool AssembleRaw(const State& s, const Inputs& inputs, const DrawRange& d, Assem
 constexpr uint64_t kRangedSpanPerVertex = 2;
 constexpr uint64_t kRangedSpanSlack = 64;
 
-// converted on the CPU: each element to a float4, vertices in range order when the indices are dense
+// how a converted element is stored: what the vertex shader reads from it is the float4 Convert makes, the input
+// assembler filling in z = 0 and w = 1
+struct PackedElement {
+    uint8_t format;
+    uint8_t bytes;
+    bool copy;  // the guest's bytes as they are
+};
+PackedElement PackedFormat(uint32_t type) {
+    switch (type) {
+        case 0x12: return {DXGI_FORMAT_R32_FLOAT, 4, true};
+        case 0x22: return {DXGI_FORMAT_R32G32_FLOAT, 8, true};
+        case 0x32: return {DXGI_FORMAT_R32G32B32_FLOAT, 12, true};
+        case 0x42: return {DXGI_FORMAT_R32G32B32A32_FLOAT, 16, true};
+        case 0x40: return {DXGI_FORMAT_B8G8R8A8_UNORM, 4, true};
+        case 0x44: return {DXGI_FORMAT_R8G8B8A8_UNORM, 4, true};
+        case 0x11: case 0x14: case 0x15: return {DXGI_FORMAT_R32_FLOAT, 4, false};
+        case 0x21: case 0x24: case 0x25: return {DXGI_FORMAT_R32G32_FLOAT, 8, false};
+        case 0x31: case 0x34: case 0x35: case 0x16: return {DXGI_FORMAT_R32G32B32_FLOAT, 12, false};
+        default: return {DXGI_FORMAT_R32G32B32A32_FLOAT, 16, false};
+    }
+}
+
+// n elements from src to dst, each with a stride of its own and the size known to the compiler
+template <uint32_t kBytes>
+void CopyElements(const uint8_t* src, uint32_t stride, uint8_t* dst, uint32_t to, uint32_t n) {
+    for (uint32_t v = 0; v < n; v++, src += stride, dst += to) std::memcpy(dst, src, kBytes);
+}
+template <uint32_t kCount>
+void ShortElements(const uint8_t* src, uint32_t stride, uint8_t* dst, uint32_t to, uint32_t n) {
+    for (uint32_t v = 0; v < n; v++, src += stride, dst += to) {
+        int16_t in[kCount];
+        float out[kCount];
+        std::memcpy(in, src, sizeof(in));
+        for (uint32_t i = 0; i < kCount; i++) out[i] = in[i];
+        std::memcpy(dst, out, sizeof(out));
+    }
+}
+void PackElements(uint32_t type, const PackedElement& e, const uint8_t* src, uint32_t stride, uint8_t* dst, uint32_t to,
+                  uint32_t n) {
+    if (e.copy) {
+        switch (e.bytes) {
+            case 4: return CopyElements<4>(src, stride, dst, to, n);
+            case 8: return CopyElements<8>(src, stride, dst, to, n);
+            case 12: return CopyElements<12>(src, stride, dst, to, n);
+            default: return CopyElements<16>(src, stride, dst, to, n);
+        }
+    }
+    switch (type) {
+        case 0x15: return ShortElements<1>(src, stride, dst, to, n);
+        case 0x25: return ShortElements<2>(src, stride, dst, to, n);
+        case 0x35: return ShortElements<3>(src, stride, dst, to, n);
+        default: break;
+    }
+    for (uint32_t v = 0; v < n; v++, src += stride, dst += to) {
+        float o[4];
+        Convert(type, src, o);
+        std::memcpy(dst, o, e.bytes);
+    }
+}
+
+// repacked on the CPU, each element where the input assembler can read it: the vertices the draw's range holds when the
+// indices are dense, drawn with the title's own indices, else the ones drawn in draw order
 bool AssembleConverted(const State& s, const Inputs& inputs, const DrawRange& d, Assembled& out) {
     using namespace kernel;
     int nregs = inputs.nregs;
-    std::vector<uint32_t> seq(d.count);
-    for (uint32_t i = 0; i < d.count; i++) seq[i] = DrawVertex(s, d, i);
     bool ranged = uint64_t(d.span) <= uint64_t(d.count) * kRangedSpanPerVertex + kRangedSpanSlack;
     uint32_t n = ranged ? d.span : d.count;
+    uint32_t to = 0;  // the packed vertex's bytes
+    for (int k = 0; k < nregs; k++) {
+        int reg = inputs.regs[k];
+        PackedElement e = PackedFormat(inputs.layout.inputs[size_t(reg)].type);
+        out.elements[size_t(reg)] = {e.format, 0, uint16_t(to)};
+        to += e.bytes;
+    }
+    out.repacked = true;
     out.vertex_count = n;
-    out.vertices.resize(size_t(n) * nregs * 4);
+    out.buffer_count = 1;
+    out.buffers[0] = {nullptr, n * to, to};
+    int from[16];
+    std::fill(std::begin(from), std::end(from), -1);
     for (int k = 0; k < nregs; k++) {
         const auto& in = inputs.layout.inputs[size_t(inputs.regs[k])];
         const auto& st = s.streams[size_t(in.stream)];
-        uint32_t data = mem::VirtualFromPhysical(R32(st.vb + kResData));
         uint32_t stride = StrideOf(s, inputs.layout, in);
-        const uint8_t* src = static_cast<const uint8_t*>(HostPtr(data + in.offset));
-        for (uint32_t v = 0; v < n; v++) {
-            uint32_t id = ranged ? d.first_vertex + v : seq[v];
-            Convert(in.type, src + size_t(id) * stride, &out.vertices[(size_t(v) * nregs + k) * 4]);
-        }
-        out.elements[size_t(inputs.regs[k])] = {DXGI_FORMAT_R32G32B32A32_FLOAT, 0, uint16_t(k * 16)};
+        const uint8_t* data = static_cast<const uint8_t*>(HostPtr(mem::VirtualFromPhysical(R32(st.vb + kResData))));
+        if (ranged) data += size_t(d.first_vertex) * stride;
+        out.packing[out.packing_count++] = {data + in.offset, stride, in.type, out.elements[size_t(inputs.regs[k])].offset};
+        if (from[in.stream] >= 0) continue;
+        from[in.stream] = int(out.packed_from_count);
+        out.packed_from[out.packed_from_count++] = {data, n * stride, stride};
     }
-    out.buffer_count = 1;
-    const uint8_t* bytes = reinterpret_cast<const uint8_t*>(out.vertices.data());
-    out.buffers[0] = {bytes, uint32_t(out.vertices.size() * 4), uint32_t(nregs * 16)};
-    auto local = [&](uint32_t i) { return ranged ? seq[i] - d.first_vertex : i; };
+    if (!ranged) {
+        out.vertices.resize(size_t(n) * (to / 4));
+        uint8_t* dst = reinterpret_cast<uint8_t*>(out.vertices.data());
+        for (uint32_t v = 0; v < n; v++) PackVertices(out, DrawVertex(s, d, v), 1, dst + size_t(v) * to);
+        out.buffers[0].src = dst;
+    } else if (out.pretransformed) {
+        MakeVertices(out);  // the HUD's placement reads them
+    }
+    if (NativePrimitive(d.prim)) return DrawNative(d, ranged, out);
+    auto local = [&](uint32_t i) { return ranged ? DrawVertex(s, d, i) - d.first_vertex : i; };
     ListIndices(d.prim, d.count, local, out.indices, out.topology);
     return UseIndexList(out);
 }
 
 }  // namespace
+
+void PackVertices(const Assembled& a, uint32_t first, uint32_t n, uint8_t* dst) {
+    for (uint32_t k = 0; k < a.packing_count; k++) {
+        const PackedInput& in = a.packing[k];
+        PackElements(in.type, PackedFormat(in.type), in.src + size_t(first) * in.stride, in.stride, dst + in.offset,
+                     a.buffers[0].stride, n);
+    }
+}
+
+void MakeVertices(Assembled& a) {
+    if (!a.repacked || a.buffers[0].src) return;
+    a.vertices.resize(a.buffers[0].bytes / 4);
+    uint8_t* dst = reinterpret_cast<uint8_t*>(a.vertices.data());
+    PackVertices(a, 0, a.vertex_count, dst);
+    a.buffers[0].src = dst;
+}
 
 void FvfInputs(uint32_t fvf, VertexShader& vs) {
     vs.inputs.fill({});

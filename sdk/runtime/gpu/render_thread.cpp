@@ -9,7 +9,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
-#if !defined(__ANDROID__) || defined(__SSE4_1__)
+#ifdef __aarch64__
+#include <arm_neon.h>
+#elif !defined(__ANDROID__) || defined(__SSE4_1__)
 #include <smmintrin.h>
 #endif
 
@@ -86,7 +88,13 @@ std::vector<Range> StateRanges() {
 
 // equal bytes, 16 at a time: most of the state is compared on every draw
 bool Same(const uint8_t* a, const uint8_t* b, size_t n) {
-#if defined(__ANDROID__) && !defined(__SSE4_1__)
+#ifdef __aarch64__
+    size_t i = 0;
+    uint8x16_t diff = vdupq_n_u8(0);
+    for (; i + 16 <= n; i += 16) diff = vorrq_u8(diff, veorq_u8(vld1q_u8(a + i), vld1q_u8(b + i)));
+    if (vmaxvq_u32(vreinterpretq_u32_u8(diff))) return false;
+    return i == n || !std::memcmp(a + i, b + i, n - i);
+#elif defined(__ANDROID__) && !defined(__SSE4_1__)
     return !std::memcmp(a, b, n);
 #else
     size_t i = 0;
@@ -101,6 +109,12 @@ bool Same(const uint8_t* a, const uint8_t* b, size_t n) {
 
 using Clock = std::chrono::steady_clock;
 uint64_t Ns(Clock::time_point t) { return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - t).count()); }
+
+// the time recording takes, measured only for the perf lines
+Clock::time_point PerfNow() { return diag::Perf() ? Clock::now() : Clock::time_point{}; }
+void CountCapture(Clock::time_point t) {
+    if (diag::Perf()) g_perf_capture_ns += Ns(t);
+}
 
 class Threaded final : public Backend {
 public:
@@ -123,7 +137,7 @@ public:
     bool Init(uint32_t width, uint32_t height) override { return inner_->Init(width, height); }
 
     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override {
-        auto t = Clock::now();
+        auto t = PerfNow();
         SendState(s);
         Cmd c{Op::Draw};
         c.a = prim;
@@ -141,11 +155,11 @@ public:
         Use(s.zs.header);
         Written(s.rt);
         if (cur_->cmds.size() >= kBatchCommands) Submit();
-        g_perf_capture_ns += Ns(t);
+        CountCapture(t);
     }
 
     void Clear(const State& s, uint32_t count, const uint8_t* rects, uint32_t flags, uint32_t color, float z, uint32_t stencil) override {
-        auto t = Clock::now();
+        auto t = PerfNow();
         SendState(s);
         Cmd c{Op::Clear};
         c.a = count;
@@ -161,12 +175,12 @@ public:
         Use(s.rt.header);
         Use(s.zs.header);
         if (flags & kClearTarget) Written(s.rt);
-        g_perf_capture_ns += Ns(t);
+        CountCapture(t);
     }
 
     // rects and points are taken now; the copy itself, CPU or GPU, runs in order like the console's
     void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects, uint32_t dst_points) override {
-        auto t = Clock::now();
+        auto t = PerfNow();
         Cmd c{Op::Copy};
         c.a = count;
         c.b = count && src_rects ? Scratch(kernel::HostPtr(src_rects), count * 16) : 0;
@@ -179,18 +193,18 @@ public:
         Use(src.header);
         Use(dst.header);
         Written(dst);
-        g_perf_capture_ns += Ns(t);
+        CountCapture(t);
     }
 
     void Present(const Surface& front) override {
-        auto t = Clock::now();
+        auto t = PerfNow();
         Cmd c{Op::Present};
         c.s1 = front;
         c.s1.header = Header(front.header);
         cur_->cmds.push_back(c);
         Use(front.header);
         uint64_t id = Submit();
-        g_perf_capture_ns += Ns(t);
+        CountCapture(t);
         // the title records one frame while the one before it draws, on the GPU too: a GPU bound frame rate then paces
         // the game like a frame rate cap, and the frame times the game measures match the frames shown
         Wait(last_present_, WaitFor::Frame, nullptr);
@@ -318,8 +332,14 @@ private:
     }
 
     void DeltaRange(const Range& r, const uint8_t* now) {
-        for (size_t off = r.off, end = r.off + r.len; off < end; off += 64)
-            Delta(reinterpret_cast<const uint8_t*>(&sent_) + off, now + off, std::min<size_t>(64, end - off));
+        // mostly nothing changed: larger pieces first
+        constexpr size_t kLook = 512;
+        for (size_t at = r.off, last = r.off + r.len; at < last; at += kLook) {
+            size_t end = std::min(at + kLook, last);
+            if (Same(reinterpret_cast<const uint8_t*>(&sent_) + at, now + at, end - at)) continue;
+            for (size_t off = at; off < end; off += 64)
+                Delta(reinterpret_cast<const uint8_t*>(&sent_) + off, now + off, std::min<size_t>(64, end - off));
+        }
     }
 
     // simple whole, or only the pieces the title marked when its Direct3D layer marks every write

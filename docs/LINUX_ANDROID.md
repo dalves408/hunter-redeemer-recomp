@@ -19,6 +19,14 @@ Goal: native Linux (x86-64) and Android (arm64) builds with the same features as
 - On-screen touch controls (`TouchPad.java`, `src/common/touch_pad.cpp`) act as controller 1. SETTINGS, CONTROLS turns them on or off and opens the editor: drag to move, size 50-200%, show or hide each one, opacity, "Aim stick also attacks", Reset all. The layout is kept in the app's `touch` preferences, on/off in settings.toml (`touch_controls`). They hide in the settings menu and when a controller, keyboard or mouse is used, until the screen is touched. Checked with injected touches and at 20:9, not yet with real thumbs or a camera cut-out.
 - Back, the on-screen menu button, or Back + Start on a pad opens the settings menu.
 - Widescreen fills the screen as on Windows, up to 32:9; checked at 16:10, 20:9 and 21:9. Movies stay 4:3, as on Windows.
+- Battery and speed (2026-12-23, first level on the tablet, 60 fps cap): 2.76 to 1.55 G instructions/s and 2.34 to 2.09 G cycles/s, about 59.5 fps. What did it:
+  - The swap chain is made the way the panel is mounted and one pass draws back buffer and menus to it (`kDrawsScreen` in `d3d11_vk.cpp`), so the display hardware shows it directly. Check with `dumpsys SurfaceFlinger`: the layer must say `DEVICE`, not `CLIENT`/`ROT_270`.
+  - The frame's drawing is submitted before waiting for the screen's image.
+  - Vertices with unreadable layouts are repacked compactly and drawn with the game's own indices; unchanged ones stay in a GPU ring (`Vertices()`; not on Windows). Uploads went from about 3 MB to 0.3 MB a frame.
+  - The mixer works on runs of frames per voice. Play positions must stay exactly those of adding the rate frame by frame: the game sees them.
+  - No accelerometer listener (`MainActivity.Surface`): each reading cost a camera service look-up and a log line on this tablet.
+  - Tried and left out: Android's normal audio path instead of the low latency one saves about 6% of a core but adds about 75 ms of sound delay.
+  - The 30 fps cap in the menu saves about another third of the cycles. The default stays 60.
 - No geometry shaders on Android: Mali's compiler crashes on one. Points and the wide menus' edges are done in the vertex shader (`PointCornersHlsl`, `EdgeVertexHlsl`).
 - Not checked: controllers and vibration, how the sound sounds, HTTPS through Java, starting a game from the lobby, the tablet as host, saves and Continue, later levels, camera cutouts, other GPUs (Adreno), phones. Texture packs need BC textures, which phones lack.
 

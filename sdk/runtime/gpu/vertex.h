@@ -19,7 +19,7 @@ enum VertexDecode : uint8_t {
     kDecodeFloat2H,  // x y w as 3 floats
 };
 
-// a buffer the draw reads: guest vertices as they are, or the float4 copy converted on the CPU
+// a buffer the draw reads: guest vertices as they are, or the copy repacked on the CPU
 struct VertexBuffer {
     const uint8_t* src = nullptr;
     uint32_t bytes = 0, stride = 0;
@@ -31,9 +31,16 @@ struct VertexElement {
     uint16_t offset = 0;
 };
 
+// an element of vertices still to be repacked: where it comes from and goes to in the packed vertex
+struct PackedInput {
+    const uint8_t* src = nullptr;
+    uint32_t stride = 0, type = 0;
+    uint16_t offset = 0;
+};
+
 // one draw's vertices and indices as the input assembler takes them
 struct Assembled {
-    std::vector<float> vertices;    // converted path: vertex_count * regs * 4
+    std::vector<float> vertices;    // converted path: the repacked vertices, buffers[0]
     std::vector<uint32_t> indices;  // converted path, or the list rebuilt for fans, quads and loops
     uint16_t regs = 0;              // input registers present, bit per v register
     uint32_t vertex_count = 0;
@@ -49,6 +56,11 @@ struct Assembled {
     uint32_t index_count = 0;         // 0: an unindexed draw of draw_count vertices
     uint32_t draw_count = 0;
     int32_t base_vertex = 0;
+    bool repacked = false;            // buffers[0] is a repacked copy
+    std::array<PackedInput, 16> packing{};  // repacked, not yet made (buffers[0].src null): PackVertices writes it
+    uint32_t packing_count = 0;
+    std::array<VertexBuffer, 16> packed_from{};  // the guest vertices it is made from, a range for each stream
+    uint32_t packed_from_count = 0;
     std::array<std::vector<uint8_t>, 16> gathered;  // raw vertices copied in draw order when the indices are sparse
 };
 
@@ -58,5 +70,10 @@ void FvfInputs(uint32_t fvf, VertexShader& out);
 // false when there is nothing to draw
 // indices: the title's 16 bit indices, null for an unindexed draw
 bool Assemble(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices, Assembled& out);
+
+// vertices first to first + n of a draw whose repacked copy is not made yet, buffers[0].stride bytes each
+void PackVertices(const Assembled& a, uint32_t first, uint32_t n, uint8_t* dst);
+// makes the copy in Assembled::vertices, for what reads buffers[0].src
+void MakeVertices(Assembled& a);
 
 }  // namespace gpu

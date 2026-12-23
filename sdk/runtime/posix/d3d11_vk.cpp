@@ -40,8 +40,33 @@ namespace d3dvk {
 
 namespace {
 
-std::recursive_mutex g_mu;  // the immediate context and everything batches own
-using Lock = std::lock_guard<std::recursive_mutex>;
+// A recursive lock whose holder takes it again for next to nothing: the renderer holds it over a whole draw (HoldContext)
+class ContextMutex {
+public:
+    void lock() {
+        const void* me = &t_me;
+        if (owner_.load(std::memory_order_relaxed) == me) {
+            depth_++;
+            return;
+        }
+        m_.lock();
+        owner_.store(me, std::memory_order_relaxed);
+        depth_ = 1;
+    }
+    void unlock() {
+        if (--depth_) return;
+        owner_.store(nullptr, std::memory_order_relaxed);
+        m_.unlock();
+    }
+
+private:
+    static inline thread_local char t_me = 0;
+    std::mutex m_;
+    std::atomic<const void*> owner_{nullptr};
+    uint32_t depth_ = 0;
+};
+ContextMutex g_mu;  // the immediate context and everything batches own
+using Lock = std::lock_guard<ContextMutex>;
 
 struct Gpu {
     VkInstance instance = VK_NULL_HANDLE;
@@ -768,6 +793,9 @@ void FlushClear(Resource& r) {
         vkCmdClearDepthStencilImage(Main(), r.img, r.layout, &r.clear_value[1].depthStencil, 1, &range);
 }
 
+// kDrawsScreen: the last frame's batch and the one after it that put it on the screen
+uint64_t g_drawn = 0, g_shown = 0;
+
 void Submit(VkSemaphore wait, VkSemaphore signal) {
     if (!g_cur) return;
     EndPass();
@@ -777,7 +805,12 @@ void Submit(VkSemaphore wait, VkSemaphore signal) {
     vkEndCommandBuffer(b.up);
     vkEndCommandBuffer(b.main);
     VkCommandBuffer cmds[2] = {b.up, b.main};
+    // what writes the screen's image (kDrawsScreen)
+#ifdef __ANDROID__
+    VkPipelineStageFlags stage = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+#else
     VkPipelineStageFlags stage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+#endif
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     si.commandBufferCount = 2;
     si.pCommandBuffers = cmds;
@@ -1285,8 +1318,13 @@ VkPipeline Pipeline() {
         k.clip = rs->d.DepthClipEnable != 0;
         k.bias = rs->d.DepthBias || rs->d.SlopeScaledDepthBias != 0;
     }
+    static PipeKey last;  // most draws use the pipeline of the one before
+    static VkPipeline last_pipe = VK_NULL_HANDLE;
+    if (last_pipe && k == last) return last_pipe;
     auto it = g_pipes.find(k);
     if (it == g_pipes.end()) it = g_pipes.emplace(k, MakePipeline(k)).first;
+    last = k;
+    last_pipe = it->second;
     return it->second;
 }
 
@@ -1507,6 +1545,12 @@ void Give(const ComPtr<T>& from, U** out) {
     *out = from.Get();
 }
 
+// set again to the same thing on most draws: then no reference is counted
+template <class T>
+void Set(ComPtr<T>& to, T* p) {
+    if (to.Get() != p) to = p;
+}
+
 struct Threading final : Com<ID3D11Multithread> {
     BOOL SetMultithreadProtected(BOOL) override { return TRUE; }  // always is
 };
@@ -1521,41 +1565,41 @@ struct Context final : Child<ID3D11DeviceContext1> {
     }
     bool Is(REFIID i) const override { return Com::Is(i) || i == IidOf<ID3D11DeviceContext>(); }
 
-    void IASetInputLayout(ID3D11InputLayout* l) override { Lock k(g_mu); C.il = l; }
+    void IASetInputLayout(ID3D11InputLayout* l) override { Lock k(g_mu); Set(C.il, l); }
     void IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY t) override { Lock k(g_mu); C.topology = t; }
     void IASetVertexBuffers(UINT first, UINT n, ID3D11Buffer* const* b, const UINT* stride, const UINT* off) override {
         Lock k(g_mu);
         for (UINT i = 0; i < n && first + i < 16; i++) {
-            C.vb[first + i] = b[i];
+            Set(C.vb[first + i], b[i]);
             C.stride[first + i] = stride[i];
             C.vb_off[first + i] = off[i];
         }
     }
     void IASetIndexBuffer(ID3D11Buffer* b, DXGI_FORMAT f, UINT off) override {
         Lock k(g_mu);
-        C.ib = b;
+        Set(C.ib, b);
         C.ib_fmt = f;
         C.ib_off = off;
     }
-    void VSSetShader(ID3D11VertexShader* s, ID3D11ClassInstance* const*, UINT) override { Lock k(g_mu); C.vs = s; }
-    void GSSetShader(ID3D11GeometryShader* s, ID3D11ClassInstance* const*, UINT) override { Lock k(g_mu); C.gs = s; }
-    void PSSetShader(ID3D11PixelShader* s, ID3D11ClassInstance* const*, UINT) override { Lock k(g_mu); C.ps = s; }
+    void VSSetShader(ID3D11VertexShader* s, ID3D11ClassInstance* const*, UINT) override { Lock k(g_mu); Set(C.vs, s); }
+    void GSSetShader(ID3D11GeometryShader* s, ID3D11ClassInstance* const*, UINT) override { Lock k(g_mu); Set(C.gs, s); }
+    void PSSetShader(ID3D11PixelShader* s, ID3D11ClassInstance* const*, UINT) override { Lock k(g_mu); Set(C.ps, s); }
     void SetCb(Stage st, UINT first, UINT n, ID3D11Buffer* const* b) {
         Lock k(g_mu);
-        for (UINT i = 0; i < n && first + i < kUbosPerStage; i++) C.cb[st * kUbosPerStage + first + i] = b[i];
+        for (UINT i = 0; i < n && first + i < kUbosPerStage; i++) Set(C.cb[st * kUbosPerStage + first + i], b[i]);
     }
     void VSSetConstantBuffers(UINT f, UINT n, ID3D11Buffer* const* b) override { SetCb(kStageVertex, f, n, b); }
     void GSSetConstantBuffers(UINT f, UINT n, ID3D11Buffer* const* b) override { SetCb(kStageGeometry, f, n, b); }
     void PSSetConstantBuffers(UINT f, UINT n, ID3D11Buffer* const* b) override { SetCb(kStagePixel, f, n, b); }
     void PSSetShaderResources(UINT f, UINT n, ID3D11ShaderResourceView* const* v) override {
         Lock k(g_mu);
-        for (UINT i = 0; i < n && f + i < kTextureSlots; i++) C.srv[f + i] = v[i];
+        for (UINT i = 0; i < n && f + i < kTextureSlots; i++) Set(C.srv[f + i], v[i]);
     }
     void PSSetSamplers(UINT f, UINT n, ID3D11SamplerState* const* s) override {
         Lock k(g_mu);
-        for (UINT i = 0; i < n && f + i < kTextureSlots; i++) C.smp[f + i] = s[i];
+        for (UINT i = 0; i < n && f + i < kTextureSlots; i++) Set(C.smp[f + i], s[i]);
     }
-    void RSSetState(ID3D11RasterizerState* s) override { Lock k(g_mu); C.rs = s; }
+    void RSSetState(ID3D11RasterizerState* s) override { Lock k(g_mu); Set(C.rs, s); }
     void RSSetViewports(UINT n, const D3D11_VIEWPORT* v) override { Lock k(g_mu); C.vp = n ? v[0] : D3D11_VIEWPORT{}; }
     void RSSetScissorRects(UINT n, const D3D11_RECT* r) override { Lock k(g_mu); C.scissor = n ? r[0] : D3D11_RECT{}; }
     void OMSetRenderTargets(UINT n, ID3D11RenderTargetView* const* rtv, ID3D11DepthStencilView* dsv) override {
@@ -1565,7 +1609,7 @@ struct Context final : Child<ID3D11DeviceContext1> {
     }
     void OMSetBlendState(ID3D11BlendState* s, const FLOAT f[4], UINT) override {
         Lock k(g_mu);
-        C.bs = s;
+        Set(C.bs, s);
         for (int i = 0; i < 4; i++) C.factor[i] = f ? f[i] : 1;
     }
     void OMSetDepthStencilState(ID3D11DepthStencilState* s, UINT ref) override {
@@ -1774,7 +1818,10 @@ struct Context final : Child<ID3D11DeviceContext1> {
     void End(ID3D11Query* q) override {
         Lock k(g_mu);
         if (C.query.Get() == q) C.query = nullptr;
-        static_cast<Query*>(q)->serial = g_cur && g_cur->recorded ? g_cur->serial : g_submitted.load();
+        auto* query = static_cast<Query*>(q);
+        query->serial = g_cur && g_cur->recorded ? g_cur->serial : g_submitted.load();
+        // a present's: when the frame is drawn, not when the screen gave an image to show it in
+        if (query->type == D3D11_QUERY_EVENT && query->serial == g_shown) query->serial = g_drawn;
     }
     HRESULT GetData(ID3D11Query* query, void* data, UINT size, UINT flags) override {
         auto* q = static_cast<Query*>(query);
@@ -2082,6 +2129,14 @@ ID3D11Device* TheDevice() {
 // The menus' layered window (include/gdi.h): a picture blended over the frame as it is shown. While one is open the
 // game may have stopped, so a change to the picture shows the last frame again.
 
+// Android: the back buffer and the menus are drawn to the screen's image in one pass, turned the way the panel is
+// mounted, so the display hardware shows it as it is. Copied unturned, the system would draw every frame once more.
+#ifdef __ANDROID__
+constexpr bool kDrawsScreen = true;
+#else
+constexpr bool kDrawsScreen = false;
+#endif
+
 struct MenuLayer {
     std::vector<uint32_t> px;
     int w = 0, h = 0;
@@ -2096,7 +2151,13 @@ struct MenuLayer {
     VkShaderModule vs = VK_NULL_HANDLE, ps = VK_NULL_HANDLE;
     VkRenderPass pass = VK_NULL_HANDLE;
     VkPipeline pipe = VK_NULL_HANDLE;
+    VkPipeline whole = VK_NULL_HANDLE;  // kDrawsScreen: the back buffer, no blending
     VkFormat fmt = VK_FORMAT_UNDEFINED;
+    // kDrawsScreen: the back buffer as a texture
+    ID3D11Texture2D* frame = nullptr;
+    VkImageView frame_view = VK_NULL_HANDLE;
+    VkDescriptorPool frame_pool = VK_NULL_HANDLE;
+    VkDescriptorSet frame_set = VK_NULL_HANDLE;
 
     static VkShaderModule Module(const char* src, const char* target) {
         ComPtr<ID3DBlob> code, err;
@@ -2119,7 +2180,10 @@ struct MenuLayer {
     bool MakeObjects(VkFormat f) {
         if (!vs) {
             vs = Module("float4 main(uint i : SV_VertexID, out float2 uv : TEXCOORD0) : SV_Position {"
-                        " uv = float2(i == 1 ? 2 : 0, i == 2 ? 2 : 0); return float4(uv * 2 - 1, 0, 1); }",
+                        " uint turn = i / 3; i %= 3;"  // quarter turns clockwise, by the first vertex of the draw
+                        " uv = float2(i == 1 ? 2 : 0, i == 2 ? 2 : 0); float2 p = uv * 2 - 1;"
+                        " if (turn == 1) p = float2(-p.y, p.x); else if (turn == 2) p = -p; else if (turn == 3) p = float2(p.y, -p.x);"
+                        " return float4(p, 0, 1); }",
                         "vs_5_0");
             ps = Module("Texture2D t : register(t0); SamplerState s : register(s0);"
                         " float4 main(float4 p : SV_Position, float2 uv : TEXCOORD0) : SV_Target { return t.Sample(s, uv); }",
@@ -2143,11 +2207,12 @@ struct MenuLayer {
         if (!vs || !ps || !layout) return false;
         if (pipe && f == fmt) return true;
         if (pipe)
-            Trash([p = pipe, r = pass] {
+            Trash([p = pipe, w = whole, r = pass] {
                 vkDestroyPipeline(g.dev, p, nullptr);
+                if (w) vkDestroyPipeline(g.dev, w, nullptr);
                 vkDestroyRenderPass(g.dev, r, nullptr);
             });
-        pipe = VK_NULL_HANDLE;
+        pipe = whole = VK_NULL_HANDLE;
         fmt = f;
         VkAttachmentDescription a{};
         a.format = f;
@@ -2157,6 +2222,16 @@ struct MenuLayer {
         a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
         a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
         a.initialLayout = a.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        VkSubpassDependency dep{};
+        if (kDrawsScreen) {
+            a.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            a.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            a.finalLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+            // after the wait for the image, which is on this stage
+            dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+            dep.srcStageMask = dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
+        }
         VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
         VkSubpassDescription sp{};
         sp.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
@@ -2166,6 +2241,8 @@ struct MenuLayer {
         rc.attachmentCount = rc.subpassCount = 1;
         rc.pAttachments = &a;
         rc.pSubpasses = &sp;
+        rc.dependencyCount = kDrawsScreen ? 1 : 0;
+        rc.pDependencies = &dep;
         if (vkCreateRenderPass(g.dev, &rc, nullptr, &pass) != VK_SUCCESS) return false;
         VkPipelineShaderStageCreateInfo st[2]{};
         for (auto& s : st) s.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, s.pName = "main";
@@ -2205,7 +2282,54 @@ struct MenuLayer {
         ci.layout = layout;
         ci.renderPass = pass;
         Check(vkCreateGraphicsPipelines(g.dev, g.pipe_cache, 1, &ci, nullptr, &pipe), "vkCreateGraphicsPipelines");
-        return pipe != VK_NULL_HANDLE;
+        if (kDrawsScreen) {
+            ba.blendEnable = VK_FALSE;
+            Check(vkCreateGraphicsPipelines(g.dev, g.pipe_cache, 1, &ci, nullptr, &whole), "vkCreateGraphicsPipelines");
+        }
+        return pipe != VK_NULL_HANDLE && (whole || !kDrawsScreen);
+    }
+
+    // a view of r and a descriptor set to draw it with, in place of the ones before
+    bool MakeSet(Resource& r, VkImageView& v, VkDescriptorPool& p, VkDescriptorSet& s) {
+        if (v)
+            Trash([v, p] {
+                vkDestroyImageView(g.dev, v, nullptr);
+                vkDestroyDescriptorPool(g.dev, p, nullptr);
+            });
+        v = VK_NULL_HANDLE, p = VK_NULL_HANDLE, s = VK_NULL_HANDLE;
+        VkImageViewCreateInfo vc{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+        vc.image = r.img;
+        vc.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vc.format = r.fmt;
+        vc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        Check(vkCreateImageView(g.dev, &vc, nullptr, &v), "vkCreateImageView");
+        const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1}};
+        VkDescriptorPoolCreateInfo pc{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        pc.maxSets = 1;
+        pc.poolSizeCount = 2;
+        pc.pPoolSizes = sizes;
+        Check(vkCreateDescriptorPool(g.dev, &pc, nullptr, &p), "vkCreateDescriptorPool");
+        VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        ai.descriptorPool = p;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &set_layout;
+        if (vkAllocateDescriptorSets(g.dev, &ai, &s) != VK_SUCCESS) return false;
+        VkDescriptorImageInfo ti{VK_NULL_HANDLE, v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, si{sampler, VK_NULL_HANDLE, {}};
+        VkWriteDescriptorSet wr[2]{};
+        for (auto& x : wr) x.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, x.dstSet = s, x.descriptorCount = 1;
+        wr[0].dstBinding = kBindTexture, wr[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, wr[0].pImageInfo = &ti;
+        wr[1].dstBinding = kBindSampler, wr[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, wr[1].pImageInfo = &si;
+        vkUpdateDescriptorSets(g.dev, 2, wr, 0, nullptr);
+        return true;
+    }
+
+    // kDrawsScreen: the back buffer ready to be drawn
+    bool PrepareFrame(VkFormat f, ID3D11Texture2D* bb) {
+        if (!MakeObjects(f)) return false;
+        if (frame != bb && !MakeSet(*bb->vk, frame_view, frame_pool, frame_set)) return false;
+        frame = bb;
+        To(*bb->vk, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        return true;
     }
 
     // the picture in its texture; false: nothing to draw
@@ -2219,37 +2343,9 @@ struct MenuLayer {
             d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
             d.SampleDesc.Count = 1;
             d.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-            if (view)
-                Trash([v = view, p = pool] {
-                    vkDestroyImageView(g.dev, v, nullptr);
-                    vkDestroyDescriptorPool(g.dev, p, nullptr);
-                });
-            view = VK_NULL_HANDLE, pool = VK_NULL_HANDLE;
             if (FAILED(g_device->CreateTexture2D(&d, nullptr, tex.ReleaseAndGetAddressOf()))) return false;
             r = tex->vk;
-            VkImageViewCreateInfo vc{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-            vc.image = r->img;
-            vc.viewType = VK_IMAGE_VIEW_TYPE_2D;
-            vc.format = r->fmt;
-            vc.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            Check(vkCreateImageView(g.dev, &vc, nullptr, &view), "vkCreateImageView");
-            const VkDescriptorPoolSize sizes[2] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1}, {VK_DESCRIPTOR_TYPE_SAMPLER, 1}};
-            VkDescriptorPoolCreateInfo pc{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-            pc.maxSets = 1;
-            pc.poolSizeCount = 2;
-            pc.pPoolSizes = sizes;
-            Check(vkCreateDescriptorPool(g.dev, &pc, nullptr, &pool), "vkCreateDescriptorPool");
-            VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-            ai.descriptorPool = pool;
-            ai.descriptorSetCount = 1;
-            ai.pSetLayouts = &set_layout;
-            if (vkAllocateDescriptorSets(g.dev, &ai, &set) != VK_SUCCESS) return false;
-            VkDescriptorImageInfo ti{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, si{sampler, VK_NULL_HANDLE, {}};
-            VkWriteDescriptorSet wr[2]{};
-            for (auto& x : wr) x.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, x.dstSet = set, x.descriptorCount = 1;
-            wr[0].dstBinding = kBindTexture, wr[0].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, wr[0].pImageInfo = &ti;
-            wr[1].dstBinding = kBindSampler, wr[1].descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER, wr[1].pImageInfo = &si;
-            vkUpdateDescriptorSets(g.dev, 2, wr, 0, nullptr);
+            if (!MakeSet(*r, view, pool, set)) return false;
             dirty = true;
         }
         if (dirty) Upload(*r, 0, nullptr, px.data(), uint32_t(w) * 4, 0);
@@ -2259,19 +2355,24 @@ struct MenuLayer {
         return true;
     }
 
-    void Draw(VkCommandBuffer cmd, VkFramebuffer fb, VkExtent2D ext) {
+    // the menus over what the image holds, or (kDrawsScreen) the back buffer, then the menus if there are any
+    void Draw(VkCommandBuffer cmd, VkFramebuffer fb, VkExtent2D ext, bool menus = true, uint32_t turn = 0) {
         VkRenderPassBeginInfo bi{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
         bi.renderPass = pass;
         bi.framebuffer = fb;
         bi.renderArea.extent = ext;
         vkCmdBeginRenderPass(cmd, &bi, VK_SUBPASS_CONTENTS_INLINE);
-        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
-        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &set, 0, nullptr);
         VkViewport v{0, 0, float(ext.width), float(ext.height), 0, 1};
         VkRect2D sc{{0, 0}, ext};
         vkCmdSetViewport(cmd, 0, 1, &v);
         vkCmdSetScissor(cmd, 0, 1, &sc);
-        vkCmdDraw(cmd, 3, 1, 0, 0);
+        auto draw = [&](VkPipeline p, VkDescriptorSet s) {
+            vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+            vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout, 0, 1, &s, 0, nullptr);
+            vkCmdDraw(cmd, 3, 1, turn * 3, 0);
+        };
+        if (kDrawsScreen) draw(whole, frame_set);
+        if (menus) draw(pipe, set);
         vkCmdEndRenderPass(cmd);
         ForgetBound();
     }
@@ -2291,6 +2392,9 @@ struct Swap final : Com<IDXGISwapChain1> {
     VkSwapchainKHR chain = VK_NULL_HANDLE;
     VkFormat fmt = VK_FORMAT_UNDEFINED;
     VkExtent2D ext{};
+    VkExtent2D window_ext{};  // kDrawsScreen: before the turn
+    VkSurfaceTransformFlagBitsKHR turned = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR;  // as the panel was
+    uint32_t turn = 0;        // the quarter turns the picture is drawn with
     std::vector<VkImage> images;
     std::vector<VkSemaphore> done;  // by image: drawn, may be shown
     std::vector<VkImageView> views;  // by image, for the menus: made when first needed
@@ -2312,6 +2416,7 @@ struct Swap final : Com<IDXGISwapChain1> {
     std::deque<uint64_t> shown;  // serials of the presents not known to be finished
 
     bool MakeBackBuffer(UINT w, UINT h) {
+        g_menu.frame = nullptr;
         D3D11_TEXTURE2D_DESC d{};
         d.Width = std::max(w, 1u);
         d.Height = std::max(h, 1u);
@@ -2388,9 +2493,20 @@ struct Swap final : Com<IDXGISwapChain1> {
         ci.imageColorSpace = pick.colorSpace;
         ci.imageExtent = ext;
         ci.imageArrayLayers = 1;
-        ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        ci.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | (kDrawsScreen ? 0 : VK_IMAGE_USAGE_TRANSFER_DST_BIT);
         ci.preTransform = caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR ? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR
                                                                                            : caps.currentTransform;
+        if (kDrawsScreen) {
+            window_ext = ext;
+            turned = caps.currentTransform;
+            turn = turned == VK_SURFACE_TRANSFORM_ROTATE_90_BIT_KHR    ? 1
+                   : turned == VK_SURFACE_TRANSFORM_ROTATE_180_BIT_KHR ? 2
+                   : turned == VK_SURFACE_TRANSFORM_ROTATE_270_BIT_KHR ? 3
+                                                                       : 0;
+            if (turn) ci.preTransform = turned;
+            if (turn & 1) std::swap(ext.width, ext.height);
+            ci.imageExtent = ext;
+        }
         ci.compositeAlpha = caps.supportedCompositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR ? VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR
                                                                                             : VK_COMPOSITE_ALPHA_INHERIT_BIT_KHR;
         ci.presentMode = mode;
@@ -2411,12 +2527,14 @@ struct Swap final : Com<IDXGISwapChain1> {
         LOGI("vulkan: swap chain %ux%u, %u images, format %d, present mode %d", ext.width, ext.height, n, int(fmt), int(mode));
         return true;
     }
-    // of a suboptimal swap chain: Android calls it that on every frame the system turns, so only the size counts there
+    // of a suboptimal swap chain: Android calls it that on every frame the system turns, so what changed counts there
     bool Resized() {
 #ifdef __ANDROID__
         int w = 0, h = 0;
         SDL_GetWindowSizeInPixels(window, &w, &h);
-        return uint32_t(w) != ext.width || uint32_t(h) != ext.height;
+        if (uint32_t(w) != window_ext.width || uint32_t(h) != window_ext.height) return true;
+        VkSurfaceCapabilitiesKHR caps;
+        return vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g.phys, surface, &caps) == VK_SUCCESS && caps.currentTransform != turned;
 #else
         return true;
 #endif
@@ -2469,6 +2587,44 @@ struct Swap final : Com<IDXGISwapChain1> {
         return Show(sync);
     }
 
+    // the back buffer copied to the screen's image, the menus drawn over it
+    void Copy(Resource& r, uint32_t image) {
+        To(r, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+        EndPass();
+        bool menu = g_menu.Prepare(fmt) && MakeFramebuffers();
+        VkCommandBuffer cmd = Main();
+        VkImageMemoryBarrier m{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        m.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        m.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        m.srcQueueFamilyIndex = m.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        m.image = images[image];
+        m.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
+                             1, &m);
+        VkImageBlit b{};
+        b.srcSubresource = b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        b.srcOffsets[1] = {int32_t(r.w), int32_t(r.h), 1};
+        b.dstOffsets[1] = {int32_t(ext.width), int32_t(ext.height), 1};
+        bool same = ext.width == r.w && ext.height == r.h;
+        vkCmdBlitImage(cmd, r.img, r.layout, m.image, m.newLayout, 1, &b, same ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+        m.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        m.oldLayout = m.newLayout;
+        VkPipelineStageFlags from = VK_PIPELINE_STAGE_TRANSFER_BIT;
+        if (menu) {
+            m.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            m.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            vkCmdPipelineBarrier(cmd, from, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &m);
+            g_menu.Draw(cmd, fbs[image], ext);
+            from = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+            m.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            m.oldLayout = m.newLayout;
+        }
+        m.dstAccessMask = 0;
+        m.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+        vkCmdPipelineBarrier(cmd, from, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0,
+                             nullptr, 1, &m);
+    }
+
     // the back buffer and the menus to the screen
     HRESULT Show(UINT sync) {
         g_menu_unseen = false;
@@ -2479,6 +2635,12 @@ struct Swap final : Com<IDXGISwapChain1> {
         Resource& r = *bb->vk;
         Cur();
         FlushClear(r);
+        // the GPU starts on the frame now: only the pass to the screen waits for the screen's image
+        if (kDrawsScreen) {
+            Submit();
+            g_drawn = g_submitted;
+            Cur();
+        }
         uint32_t image = 0;
         bool have = false;
         size_t slot = 0;
@@ -2497,42 +2659,17 @@ struct Swap final : Com<IDXGISwapChain1> {
         if (!have) {
             Submit();
         } else {
-            To(r, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-            EndPass();
-            bool menu = g_menu.Prepare(fmt) && MakeFramebuffers();
-            VkCommandBuffer cmd = Main();
-            VkImageMemoryBarrier m{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-            m.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            m.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            m.srcQueueFamilyIndex = m.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            m.image = images[image];
-            m.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-            vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr,
-                                 1, &m);
-            VkImageBlit b{};
-            b.srcSubresource = b.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            b.srcOffsets[1] = {int32_t(r.w), int32_t(r.h), 1};
-            b.dstOffsets[1] = {int32_t(ext.width), int32_t(ext.height), 1};
-            bool same = ext.width == r.w && ext.height == r.h;
-            vkCmdBlitImage(cmd, r.img, r.layout, m.image, m.newLayout, 1, &b, same ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
-            m.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            m.oldLayout = m.newLayout;
-            VkPipelineStageFlags from = VK_PIPELINE_STAGE_TRANSFER_BIT;
-            if (menu) {
-                m.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-                m.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-                vkCmdPipelineBarrier(cmd, from, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &m);
-                g_menu.Draw(cmd, fbs[image], ext);
-                from = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
-                m.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
-                m.oldLayout = m.newLayout;
+            if (kDrawsScreen) {
+                bool ready = g_menu.PrepareFrame(fmt, bb.Get());
+                bool menu = g_menu.Prepare(fmt);
+                EndPass();
+                if (ready && MakeFramebuffers()) g_menu.Draw(Main(), fbs[image], ext, menu, turn);
+            } else {
+                Copy(r, image);
             }
-            m.dstAccessMask = 0;
-            m.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-            vkCmdPipelineBarrier(cmd, from, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, nullptr, 0,
-                                 nullptr, 1, &m);
             acquires[slot].serial = g_cur->serial;
             Submit(acquires[slot].sem, done[image]);
+            if (kDrawsScreen) g_shown = g_submitted;
             VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
             pi.waitSemaphoreCount = 1;
             pi.pWaitSemaphores = &done[image];
@@ -2894,11 +3031,18 @@ bool MenuTick() {
     return g_menu_unseen;
 }
 bool HasGeometryShaders() { return g.feat.geometryShader; }
+struct HoldContext {  // declared by gpu/d3d11.cpp
+    HoldContext();
+    ~HoldContext();
+};
+HoldContext::HoldContext() { g_mu.lock(); }
+HoldContext::~HoldContext() { g_mu.unlock(); }
 // Android, event thread: the app leaves the screen or is back
 void Background(bool on) {
     g_background = on;
     Lock k(g_mu);
     if (on && g_swap) g_swap->Leave();
+    if (on && g_pipes.size() > g_pipes_saved) SavePipelines();  // the system may end the app from here without a word
 }
 // before the game starts (an online game connects first): Wayland shows no window that nothing was drawn to
 void ShowEarly(SDL_Window* window) {

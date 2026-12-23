@@ -27,6 +27,10 @@ void StartOutput(std::function<void(float*, uint32_t)> render) {
             LOGE("audio: no output, no sound: %s", SDL_GetError());
             return;
         }
+        // the device tells when it takes some, instead of being asked every other millisecond
+        SDL_Semaphore* taken = SDL_CreateSemaphore(0);
+        SDL_SetAudioStreamGetCallback(
+            s, [](void* sem, SDL_AudioStream*, int, int) { SDL_SignalSemaphore(static_cast<SDL_Semaphore*>(sem)); }, taken);
         SDL_ResumeAudioStreamDevice(s);
         LOGR("audio: %s", SDL_GetCurrentAudioDriver());
         // as the XAudio2 output: 30 ms queued, 10 more each time it runs dry, up to 100
@@ -42,7 +46,7 @@ void StartOutput(std::function<void(float*, uint32_t)> render) {
                 LOGI("audio: output starved, queueing %d ms", depth * 10);
             }
             if (queued >= depth) {
-                SDL_Delay(2);
+                SDL_WaitSemaphoreTimeout(taken, 5);
                 continue;
             }
             render(b.data(), kFrames);

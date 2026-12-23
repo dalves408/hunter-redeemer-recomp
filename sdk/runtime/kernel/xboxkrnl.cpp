@@ -129,7 +129,7 @@ void InitKernelData() {
                 PutSystemTime(DataAddress(120), InterruptTime());
                 PutSystemTime(DataAddress(154), uint64_t(Now100ns()));
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(sched::On() ? 100 : 1));
         }
     }).detach();
 }

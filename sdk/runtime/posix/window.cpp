@@ -424,8 +424,12 @@ void Pace() {
     auto period = std::chrono::nanoseconds(1000000000ull / cap);
     next += period;
     if (next < now - period) next = now;
+#ifdef __ANDROID__
+    std::this_thread::sleep_until(next);  // no waiting awake on a battery
+#else
     if (auto until = next - std::chrono::microseconds(300); clock::now() < until) std::this_thread::sleep_until(until);
     while (clock::now() < next) std::this_thread::yield();
+#endif
 }
 
 // ---- a relaunch replaces this process (kernel::Relaunch), so nothing is handed over ----------------------------------

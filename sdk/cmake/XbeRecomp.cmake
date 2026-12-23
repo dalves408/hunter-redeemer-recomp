@@ -171,6 +171,11 @@ function(add_xbe_image target xbe config partitions game_dir)
         add_library(${target} SHARED)  # libmain.so, which SDL's activity loads
         set_target_properties(${target} PROPERTIES OUTPUT_NAME main)
         set_target_properties(${target}_code PROPERTIES POSITION_INDEPENDENT_CODE ON)
+        # scheduled for the big cores the game's threads are kept on, for any arm64 to run
+        if(CMAKE_ANDROID_ARCH_ABI STREQUAL "arm64-v8a" OR ANDROID_ABI STREQUAL "arm64-v8a")
+            target_compile_options(${target}_code PRIVATE -mtune=cortex-a76)
+            target_compile_options(${target} PRIVATE -mtune=cortex-a76)
+        endif()
     else()
         add_executable(${target} WIN32)
     endif()
@@ -191,6 +196,7 @@ function(add_xbe_image target xbe config partitions game_dir)
         if(ANDROID)
             target_link_libraries(${target} PRIVATE android log)
             target_link_options(${target} PRIVATE -g -Wl,-z,max-page-size=16384 -Wl,-u,JNI_OnLoad
+                                -Wl,-Bsymbolic  # calls between the library's own functions go straight there
                                 -Wl,--wrap=pthread_create)
             return()
         endif()
