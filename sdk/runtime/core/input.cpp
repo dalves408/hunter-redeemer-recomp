@@ -32,6 +32,7 @@ namespace {
 std::mutex g_lock;
 bool g_sdl = false;
 SDL_Gamepad* g_pads[4] = {};
+uint64_t g_added[4] = {};  // SDL_GetTicks when the pad came
 std::atomic<int> g_device{-1};
 
 // by the letters SDL knows to be on the pad
@@ -46,6 +47,9 @@ Device DeviceOf(SDL_Gamepad* pad) {
         if (__system_property_get("persist.vendor.mangmi.isxbox", v) > 0 && (v[0] == 'f' || v[0] == '0'))
             return Device::NintendoLetters;
     }
+    // Retroid's: "controller style" Retro is a pad of its own ("Retroid Pocket Controller"), XBox another
+    const char* name = SDL_GetGamepadName(pad);
+    if (name && SDL_strncasecmp(name, "Retroid", 7) == 0) return Device::NintendoLetters;
 #endif
     SDL_GamepadButtonLabel south = SDL_GetGamepadButtonLabel(pad, SDL_GAMEPAD_BUTTON_SOUTH);
     if (south == SDL_GAMEPAD_BUTTON_LABEL_CROSS) return Device::PlayStation;
@@ -74,6 +78,7 @@ void AddPad(SDL_JoystickID id) {
     SDL_Gamepad** slot = std::find(std::begin(g_pads), std::end(g_pads), nullptr);
     if (slot == std::end(g_pads)) return;
     *slot = SDL_OpenGamepad(id);
+    g_added[slot - g_pads] = SDL_GetTicks();
     const char* name = *slot ? SDL_GetGamepadName(*slot) : SDL_GetError();
     LOGI("input: controller %d %s: %s", int(slot - g_pads) + 1, *slot ? "plugged in" : "failed to open", name ? name : "");
 }
@@ -81,9 +86,21 @@ void AddPad(SDL_JoystickID id) {
 void RemovePad(SDL_JoystickID id) {
     for (int i = 0; i < 4; i++) {
         if (!g_pads[i] || SDL_GetGamepadID(g_pads[i]) != id) continue;
+        const uint16_t vendor = SDL_GetGamepadVendor(g_pads[i]);
         SDL_CloseGamepad(g_pads[i]);
         g_pads[i] = nullptr;
+        // a handheld whose button layout was switched comes back as another pad: look again
+        if (g_device != int(Device::Keyboard) && g_device != int(Device::Touch)) g_device = -1;
         LOGI("input: controller %d unplugged", i + 1);
+        // a pad of the same maker that came just before this one went is this one under another name (Retroid's
+        // controller style; Android tells of the new one first): it stays the same player's
+        for (int j = 0; j < 4; j++) {
+            if (!g_pads[j] || !vendor || SDL_GetGamepadVendor(g_pads[j]) != vendor || SDL_GetTicks() - g_added[j] > 1000) continue;
+            std::swap(g_pads[i], g_pads[j]);
+            std::swap(g_added[i], g_added[j]);
+            LOGI("input: controller %d is now %d", j + 1, i + 1);
+            break;
+        }
     }
 }
 
