@@ -32,15 +32,16 @@ namespace hui {
 
 const char* const kPageName[kPages] = {"VIDEO", "CONTROLS"};
 const std::vector<int> kPageItems[kPages] = {{kScale, kMode, kWide, kVsync, kFps, kAa, kAniso, kTextures},
-                                             {kKeyboard, kRumble, kAim, kShare}};
+                                             {kKeyboard, kPrompts, kRumble, kAim, kShare}};
 
 namespace {
 
 const char* const kLabels[kItems] = {"Render scale", "Display mode",    "Widescreen",      "VSync",
                                      "Frame rate",   "Anti-aliasing",   "Anisotropic filter",
-                                     "Hi-res textures", "Keyboard and mouse", "Vibration",
+                                     "Hi-res textures", "Keyboard and mouse", "Button prompts", "Vibration",
                                      "Aim assist",      "Share new shaders"};
-const char* const kScaleText[5] = {"1x  (Xbox, 480 lines)", "2x  (960)", "3x  (1440)", "4x  (1920)", "5x  (2400)"};
+const char* const kScaleText[6] = {"1x  (Xbox, 480 lines)", "2x  (960)", "3x  (1440)", "4x  (1920)", "5x  (2400)",
+                                   "Match the screen"};
 const char* const kModeText[2] = {"Windowed", "Fullscreen"};
 const char* const kWideText[2] = {"Off  (4:3)", "On  (fills the screen)"};
 const uint32_t kFpsCap[4] = {30, 60, 1, 0};
@@ -49,6 +50,7 @@ const char* const kAaText[2] = {"Off", "SMAA Ultra"};
 const uint32_t kAnisoLevel[5] = {0, 2, 4, 8, 16};
 const char* const kAnisoText[5] = {"Off", "2x", "4x", "8x", "16x"};
 const char* const kOffOn[2] = {"Off", "On"};
+const char* const kPromptText[5] = {"Match what you play with", "Xbox", "PlayStation", "Nintendo", "Keyboard and mouse"};
 
 }  // namespace
 
@@ -73,7 +75,8 @@ const char* Label(int item) { return item >= 0 && item < kItems ? kLabels[item] 
 
 int Count(int item, bool textures_installed) {
     switch (item) {
-        case kScale: case kAniso: return 5;
+        case kScale: return 6;
+        case kAniso: case kPrompts: return 5;
         case kFps: return 4;
         case kAim: return 11;
         case kTextures: return textures_installed ? 2 : 0;
@@ -84,7 +87,7 @@ int Count(int item, bool textures_installed) {
 
 int Index(int item, const UiSettings& s) {
     switch (item) {
-        case kScale: return std::clamp(s.scale, 1, 5) - 1;
+        case kScale: return s.scale ? std::clamp(s.scale, 1, 5) - 1 : 5;
         case kMode: return s.fullscreen;
         case kWide: return s.widescreen;
         case kVsync: return s.vsync;
@@ -99,6 +102,7 @@ int Index(int item, const UiSettings& s) {
         case kTextures: return s.textures;
         case kKeyboard: return s.keyboard;
         case kRumble: return s.rumble;
+        case kPrompts: return std::clamp(s.prompts, 0, 4);
         case kAim: return std::clamp(s.aim, 0, 10);
         case kShare: return s.share == 1;
     }
@@ -114,6 +118,7 @@ std::string Text(int item, const UiSettings& s, bool textures_installed) {
         case kFps: return kFpsText[v];
         case kAa: return kAaText[v];
         case kAniso: return kAnisoText[v];
+        case kPrompts: return kPromptText[v];
         case kTextures: return textures_installed ? kOffOn[v] : "Not installed";
         case kVsync: case kKeyboard: case kRumble: return kOffOn[v];
         case kShare: return kOffOn[v];  // not asked yet shows Off: nothing is shared until a yes
@@ -125,7 +130,7 @@ std::string Text(int item, const UiSettings& s, bool textures_installed) {
 
 void Set(int item, UiSettings& s, int v) {
     switch (item) {
-        case kScale: s.scale = v + 1; break;
+        case kScale: s.scale = v == 5 ? 0 : v + 1; break;
         case kMode: s.fullscreen = v; break;
         case kWide: s.widescreen = v; break;
         case kVsync: s.vsync = v; break;
@@ -135,6 +140,7 @@ void Set(int item, UiSettings& s, int v) {
         case kTextures: s.textures = v; break;
         case kKeyboard: s.keyboard = v; break;
         case kRumble: s.rumble = v; break;
+        case kPrompts: s.prompts = v; break;
         case kAim: s.aim = v; break;
         case kShare: s.share = v; break;
     }
@@ -379,6 +385,26 @@ void Chrome(Surface& s, RECT r, int u) {
     RECT in = r;
     InflateRect(&in, -w * 3, -w * 3);
     Frame(s, in, RGB(150, 22, 28), std::max(1, w / 2));
+}
+
+// a 128 x 128 BGRA picture shrunk to size, each pixel the mean of those it covers
+void Icon(Surface& s, int x, int y, int size, const uint32_t* px) {
+    GdiFlush();
+    constexpr int n = 128;
+    for (int dy = std::max(0, -y); dy < size && y + dy < s.h; dy++)
+        for (int dx = std::max(0, -x); dx < size && x + dx < s.w; dx++) {
+            int x0 = dx * n / size, x1 = std::max((dx + 1) * n / size, x0 + 1);
+            int y0 = dy * n / size, y1 = std::max((dy + 1) * n / size, y0 + 1);
+            uint32_t a = 0, r = 0, g = 0, b = 0;
+            for (int j = y0; j < y1; j++)
+                for (int i = x0; i < x1; i++) {
+                    uint32_t v = px[j * n + i], w = v >> 24;
+                    a += w, r += (v >> 16 & 255) * w, g += (v >> 8 & 255) * w, b += (v & 255) * w;
+                }
+            if (!a) continue;
+            uint32_t& p = s.px[size_t(y + dy) * s.w + x + dx];
+            p = Mix(p, int(r / a), int(g / a), int(b / a), float(a) / float((x1 - x0) * (y1 - y0) * 255));
+        }
 }
 
 void DrawButton(Surface& s, Button& b, int u) {
@@ -1074,6 +1100,7 @@ void DrawConsent(Surface& s, Consent& c, int x, int y, int u) {
         g.SetSmoothingMode(gp::SmoothingModeAntiAlias);
         Pen2 p{g, 0, 0, 1};
         for (int i = 0; i < 2; i++) {
+            if (c.icon[i]) continue;
             float cx = float(c.card[i].left + u / 3 + dot / 2), cy = float(ct + u / 3 + dot / 2);
             p.Circle(cx, cy, dot / 2.f + std::max(1, u / 24), 0x0A0E18);
             p.Circle(cx, cy, dot / 2.f, kKeyCol[i]);
@@ -1082,7 +1109,8 @@ void DrawConsent(Surface& s, Consent& c, int x, int y, int u) {
     HFONT fk = BodyBold(u * 60 / 100), fw = Title(u * 70 / 100), fl = Body(u * kConsentText / 100);
     for (int i = 0; i < 2; i++) {
         int a = c.card[i].left + u / 3;
-        Text(s, {a, ct + u / 3, a + dot, ct + u / 3 + dot}, kKey[i], fk, kTextHi, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (c.icon[i]) Icon(s, a - dot / 16, ct + u / 3 - dot / 16, dot * 9 / 8, c.icon[i]);
+        else Text(s, {a, ct + u / 3, a + dot, ct + u / 3 + dot}, kKey[i], fk, kTextHi, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         Text(s, {a + dot + u / 4, ct + u / 3, c.card[i].right - u / 3, ct + u / 3 + dot}, kWord[i], fw,
              i == 0 ? RGB(178, 230, 150) : RGB(255, 170, 160), DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         Text(s, {a, ct + u * 13 / 10, c.card[i].right - u / 3, cb - u / 8}, kLine[i], fl,

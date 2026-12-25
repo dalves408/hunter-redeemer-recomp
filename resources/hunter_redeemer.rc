@@ -3,3 +3,4 @@
 IDI_ICON1 ICON "hunter_redeemer.ico"
 IDB_UI_STRIP BITMAP "ui_strip.bmp"
 IDB_UI_GLYPH BITMAP "ui_glyph.bmp"
+IDR_PROMPTS RCDATA "prompts.bin"

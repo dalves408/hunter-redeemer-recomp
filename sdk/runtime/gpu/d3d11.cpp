@@ -406,6 +406,8 @@ bool LatchCpuWrite(Target& t) {
     return true;
 }
 
+constexpr uint64_t kArtKeys = 0xA47A47A400000000;  // pack_textures_: GameInfo::art_image's pictures
+
 struct Tex {
     ComPtr<ID3D11Resource> res;
     ComPtr<ID3D11ShaderResourceView> srv;
@@ -421,6 +423,7 @@ struct Tex {
     uint8_t flags = 0;          // Extension::Decoded's
     const Tex* swap = nullptr;  // the texture pack's image drawn in its place
     uint64_t pack_key = 0;      // its pack image is still loading
+    int art = -1;               // GameInfo::art: the picture drawn in its place changes as the game runs
     uint32_t pack_gen = 0;      // texturedumper::Generation the key was taken at, 0 after new bytes
 };
 
@@ -500,6 +503,7 @@ struct DrawTextures {
     DXGI_FORMAT fmt[4] = {};
     uint32_t levels[4] = {1, 1, 1, 1};
     uint32_t guest_w[4] = {};   // the game's own texture width (a hi-res pack image is wider), 0 for a target
+    bool art[4] = {};           // GameInfo::art_image's picture: larger than it is drawn, always filtered across its levels
     bool rt[4] = {};            // stage samples a render target
     float k[4] = {1, 1, 1, 1};  // Extension::Sample's k
     float wide[4] = {};         // host texels per console texel of a target read into a smaller one, 0 otherwise
@@ -656,6 +660,7 @@ private:
     void LatchPackKey(Tex& tx, const TextureDesc& d, const FormatInfo& fi, const uint32_t* colours);
     void LatchPackImage(Tex& tx);
     void CreatePackTexture(Tex& r, const texturedumper::Image& img);
+    const Tex* ArtTexture(int which);
     void EnsurePixelShader(const PixelKey& pk, DrawShaders& sh, bool wait);
     void BuildPipelineKey(const State& s, const Assembled& a, uint64_t vh, uint64_t ph, PsoKey& k);
     void KeyDepthStencil(const State& s, const Assembled& a, PsoKey& k);
@@ -2528,7 +2533,9 @@ ID3D11ShaderResourceView* D3D11Backend::BindGuestTexture(const State& s, int sta
     }
     if (tx.pack_gen != texturedumper::Generation()) LatchPackKey(tx, d, fi, colours);
     if (tx.pack_key) LatchPackImage(tx);
-    const Tex& drawn = tx.swap ? *tx.swap : tx;
+    const Tex* art = tx.art >= 0 ? ArtTexture(tx.art) : nullptr;
+    stages.art[stage] = art != nullptr;
+    const Tex& drawn = art ? *art : tx.swap ? *tx.swap : tx;
     stages.fmt[stage] = drawn.fmt;
     stages.levels[stage] = drawn.levels;
     stages.res[stage] = drawn.res.Get();
@@ -2543,7 +2550,10 @@ void D3D11Backend::LatchPackKey(Tex& tx, const TextureDesc& d, const FormatInfo&
     const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(d.data));
     tx.pack_gen = texturedumper::Generation();
     tx.swap = nullptr;
-    uint64_t key = texturedumper::Key(d, fi, p, colours);
+    const app::GameInfo& game = app::kGame;
+    bool art = game.art && game.art_size(d.width, d.height);
+    uint64_t key = texturedumper::Key(d, fi, p, colours, art);
+    tx.art = art && key ? game.art(key) : -1;
     texturedumper::Dump(key, d, p, colours);
     if (texturedumper::Replacing()) texturedumper::Seen(key, d, p, colours);
     // dumping alone keys the bytes too: the pack image is not drawn then
@@ -2566,6 +2576,18 @@ void D3D11Backend::LatchPackImage(Tex& tx) {
     }
     if (it->second.res) tx.swap = &it->second;
     tx.pack_key = 0;
+}
+
+// the picture the game's own code has for a texture now, null: the texture as it is
+const Tex* D3D11Backend::ArtTexture(int which) {
+    uint32_t picture = app::kGame.art_now(which);
+    if (!picture) return nullptr;
+    auto [it, fresh] = pack_textures_.try_emplace(kArtKeys | picture);
+    if (fresh) {
+        texturedumper::Image img;
+        if (app::kGame.art_image(picture, img)) CreatePackTexture(it->second, img);
+    }
+    return it->second.res ? &it->second : nullptr;
 }
 
 void D3D11Backend::CreatePackTexture(Tex& r, const texturedumper::Image& img) {
@@ -2599,6 +2621,7 @@ ID3D11ShaderResourceView* D3D11Backend::BindTexture(const State& s, int stage, D
     stages.levels[stage] = 1;
     stages.res[stage] = nullptr;
     stages.guest_w[stage] = 0;
+    stages.art[stage] = false;
     TextureDesc d;
     if (!s.textures[size_t(stage)] || !Describe(s.textures[size_t(stage)], d)) return nullptr;
     const FormatInfo& fi = Format(d.format);
@@ -2653,6 +2676,12 @@ D3D11_SAMPLER_DESC StageSampler(const State& s, int i, const DrawTextures& stage
     sd.MaxLOD = mip ? D3D11_FLOAT32_MAX : sd.MinLOD;
     sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
     Color(t[kTssBorderColor], sd.BorderColor);
+    if (stages.art[i]) {
+        sd.Filter = D3D11_FILTER_MIN_MAG_MIP_LINEAR;
+        sd.MaxAnisotropy = 1;
+        sd.MipLODBias = sd.MinLOD = 0;
+        sd.MaxLOD = D3D11_FLOAT32_MAX;
+    }
     if (stages.info[i].shadow) {
         // the console tests texel OP r, D3D11 tests r OP texel; with both reversed (g_reversed_depth) it is the same OP
         sd.Filter = lin(min) || lin(mag) ? D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT

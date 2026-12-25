@@ -49,7 +49,7 @@ void Load() {
     if (s.display_mode == DisplayMode::Borderless) s.display_mode = DisplayMode::Fullscreen;
     s.width = t["width"].value_or(s.width);
     s.height = t["height"].value_or(s.height);
-    s.render_scale = std::clamp(t["render_scale"].value_or(s.render_scale), 1u, 5u);
+    s.render_scale = std::clamp(t["render_scale"].value_or(s.render_scale), 0u, 5u);
     s.fps_cap = t["fps_cap"].value_or(s.fps_cap);
     s.vsync = t["vsync"].value_or(s.vsync);
     s.aniso = t["anisotropic_filtering"].value_or(s.aniso);
@@ -58,6 +58,7 @@ void Load() {
     s.texture_dump_format = std::min(t["texture_dump_format"].value_or(s.texture_dump_format), 1u);
     s.smaa = t["anti_aliasing"].value_or(std::string(s.smaa ? "smaa_ultra" : "off")) == "smaa_ultra";
     s.rumble = t["vibration"].value_or(s.rumble);
+    s.button_prompts = std::clamp(t["button_prompts"].value_or(s.button_prompts), 0u, 4u);
     s.widescreen = t["widescreen"].value_or(s.widescreen);
     s.keyboard = t["keyboard"].value_or(s.keyboard);
     s.memory_cards = t["memory_cards"].value_or(s.memory_cards);
@@ -95,6 +96,7 @@ toml::table Table() {
                   {"vibration", s.rumble},
                   {"widescreen", s.widescreen},
                   {"keyboard", s.keyboard},
+                  {"button_prompts", int64_t(s.button_prompts)},
                   {"memory_cards", s.memory_cards},
                   {"join_ip", s.join_ip},
                   {"online_role", int64_t(s.online_role)},
@@ -190,9 +192,10 @@ Mode CachedOutput() {
 }
 
 float RenderScale(uint32_t guest_height) {
-    // whole multiples of the Xbox picture: 1x is its own 480 lines
-    (void)guest_height;
-    return float(std::clamp(Get().render_scale, 1u, 5u));
+    // whole multiples of the Xbox picture, 1x is its own 480 lines; or as many lines as the screen has, each drawn once
+    uint32_t n = Get().render_scale;
+    if (!n && guest_height) return std::clamp(float(CachedOutput().height) / float(guest_height), 1.0f, 5.0f);
+    return float(std::clamp(n, 1u, 5u));
 }
 
 // as the renderer's (DrawFrame): gameplay widened by the picture's factor, the menus by their own to reach the edges

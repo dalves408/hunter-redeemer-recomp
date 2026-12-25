@@ -17,6 +17,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 #include "app/app.h"
 #include "core/log.h"
@@ -29,6 +32,41 @@ namespace {
 std::mutex g_lock;
 bool g_sdl = false;
 SDL_Gamepad* g_pads[4] = {};
+std::atomic<int> g_device{-1};
+
+// by the letters SDL knows to be on the pad
+Device DeviceOf(SDL_Gamepad* pad) {
+    // a steering wheel has no letters to show: the keys
+    if (SDL_GetJoystickType(SDL_GetGamepadJoystick(pad)) == SDL_JOYSTICK_TYPE_WHEEL) return Device::Keyboard;
+#ifdef __ANDROID__
+    // MANGMI's handhelds: their quick setting "button layout" makes the built-in pad an Xbox or a Switch one. Android
+    // gives the same buttons either way, by the letter
+    if (SDL_GetGamepadVendor(pad) == 0x045E && SDL_GetGamepadProduct(pad) == 0x028E) {
+        char v[PROP_VALUE_MAX] = {};
+        if (__system_property_get("persist.vendor.mangmi.isxbox", v) > 0 && (v[0] == 'f' || v[0] == '0'))
+            return Device::NintendoLetters;
+    }
+#endif
+    SDL_GamepadButtonLabel south = SDL_GetGamepadButtonLabel(pad, SDL_GAMEPAD_BUTTON_SOUTH);
+    if (south == SDL_GAMEPAD_BUTTON_LABEL_CROSS) return Device::PlayStation;
+    if (south == SDL_GAMEPAD_BUTTON_LABEL_B) return Device::Nintendo;
+    switch (SDL_GetGamepadType(pad)) {
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_PRO:
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_LEFT:
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_RIGHT:
+        case SDL_GAMEPAD_TYPE_NINTENDO_SWITCH_JOYCON_PAIR: return Device::NintendoLetters;
+        default: return Device::Xbox;
+    }
+}
+
+bool InUse(const Pad& p) {
+    if (p.buttons) return true;
+    for (uint8_t a : p.analog)
+        if (a > 60) return true;
+    for (int v : {p.lx, p.ly, p.rx, p.ry})
+        if (v > 14000 || v < -14000) return true;
+    return false;
+}
 
 void AddPad(SDL_JoystickID id) {
     for (SDL_Gamepad* pad : g_pads)
@@ -151,6 +189,22 @@ std::atomic<bool> g_blocked{false};
 
 void SetBlocked(bool blocked) { g_blocked = blocked; }
 
+void Used(Device d) {
+    if (g_device.exchange(int(d)) != int(d)) LOGI("input: playing with device %d", int(d));
+}
+
+Device LastDevice() {
+    if (int d = g_device; d >= 0) return Device(d);
+    std::lock_guard lock(g_lock);
+    for (SDL_Gamepad* pad : g_pads)
+        if (pad) return DeviceOf(pad);
+#ifdef __ANDROID__
+    return Device::Touch;
+#else
+    return app::Get().keyboard ? Device::Keyboard : Device::Xbox;
+#endif
+}
+
 Pad PollRaw(int port) {
     Pad p;
     {
@@ -178,6 +232,7 @@ Pad PollRaw(int port) {
             p.ly = int16_t(-1 - axis(SDL_GAMEPAD_AXIS_LEFTY));
             p.rx = int16_t(axis(SDL_GAMEPAD_AXIS_RIGHTX));
             p.ry = int16_t(-1 - axis(SDL_GAMEPAD_AXIS_RIGHTY));
+            if (InUse(p)) Used(DeviceOf(pad));
         }
     }
     return p;
@@ -187,7 +242,7 @@ Pad Poll(int port) {
     Pad p = PollRaw(port);
     // the keyboard is controller 1 even without a pad plugged in there
     if (port == 0 && app::Get().keyboard) {
-        KeyboardPad(p);
+        if (KeyboardPad(p)) Used(Device::Keyboard);
         p.connected = true;
     }
     if (app::kGame.pad) app::kGame.pad(port, p);

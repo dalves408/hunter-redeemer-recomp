@@ -50,6 +50,7 @@
 #include "gpu/backend.h"
 #include "hunter_ui.h"
 #include "phone_chat.h"
+#include "prompts.h"
 #include "touch_pad.h"
 
 #ifdef _WIN32
@@ -85,11 +86,11 @@ extern float g_aim_assist;  // src/common/game_info.cpp
 #ifdef __ANDROID__
 #define MENU_KEYS "Back"
 #define THIS_DEVICE "device"
-#define MENU_CLOSES "Back or B"
+#define MENU_CLOSES "Back or "
 #else
 #define MENU_KEYS "F1 / Esc"
 #define THIS_DEVICE "PC"
-#define MENU_CLOSES "F1, Esc or B"
+#define MENU_CLOSES "F1, Esc or "
 #endif
 
 namespace overlay {
@@ -188,6 +189,7 @@ hui::UiSettings Ui() {
     u.textures = s.custom_textures;
     u.keyboard = s.keyboard;
     u.rumble = s.rumble;
+    u.prompts = int(s.button_prompts);
     u.share = s.share_shaders;
     u.aim = int(std::lround(hunter::g_aim_assist * 10));
     return u;
@@ -217,6 +219,7 @@ void Step(int item, int dir) {
         case hui::kAniso: s.aniso = u.aniso; break;
         case hui::kTextures: s.custom_textures = u.textures; break;
         case hui::kKeyboard: s.keyboard = u.keyboard; break;
+        case hui::kPrompts: s.button_prompts = uint32_t(u.prompts); break;
         case hui::kRumble:
             s.rumble = u.rumble;
             if (!u.rumble)
@@ -802,11 +805,12 @@ std::string OnlineHint() {
         return "Type your message: Enter sends it, Esc stops.";
     }
     if (g_edit) return "Type, then Enter to keep it (Esc drops it). On a pad: Up/Down change the letter, Right adds one, "
-                       "Left takes one back, A keeps it.";
+                       "Left takes one back, " + std::string(prompts::Name(prompts::kA)) + " keeps it.";
     if (netplay::Active() || lobby::GetState() != lobby::kOff) {
         if (!g_online_note.empty()) return g_online_note;
         if (lobby::GetState() == lobby::kClosed && !netplay::Active()) return lobby::Status();
-        return "Enter (or A) on the message box to write; a pad types with the letter wheel. PHONE (or Y) shows a code "
+        return "Enter (or " + std::string(prompts::Name(prompts::kA)) + ") on the message box to write; a pad types with "
+               "the letter wheel. PHONE (or " + prompts::Name(prompts::kY) + ") shows a code "
                "for chatting on your phone.";
     }
     if (!g_online_note.empty()) return g_online_note;
@@ -1243,10 +1247,10 @@ void DrawSettings() {
         p.keys_slot = int(rows.size()) - 2;  // under the settings rows, Close and Quit apart
         p.keys_on = u.keyboard;
         p.hint = "Gamepads work as they are plugged in; Back + Start opens this menu. Tab or the triggers switch tabs. "
-                 "" MENU_CLOSES " closes.";
+                 "" MENU_CLOSES + std::string(prompts::Name(prompts::kB)) + " closes.";
     } else {
         p.hint = "Up/Down choose, Left/Right change, Tab or the triggers switch tabs. Changes apply at once and are "
-                 "saved. " MENU_CLOSES " closes.";
+                 "saved. " MENU_CLOSES + std::string(prompts::Name(prompts::kB)) + " closes.";
     }
     // a row is 6% of the window's height, as long as the panel fits
     int unit = std::max(c.ch * 6 / 100, 20);
@@ -1362,11 +1366,16 @@ void DrawBuild() {
 
 // "SHARE NEW SHADERS?": asked once, after the shaders are built and before the game starts. Nothing is focused: A, Y
 // or Space answers yes, B, N, Esc or Backspace no, or a click on a card.
+input::Device g_c_device = input::Device::Xbox;  // whose buttons it shows
+
 void DrawConsent() {
     Canvas c;
     if (!c.Begin()) return;
     hui::Consent d;
     d.hover = g_c_hover;
+    g_c_device = prompts::Shown();
+    d.icon[0] = prompts::Icon(prompts::kA);
+    d.icon[1] = prompts::Icon(prompts::kB);
     int unit = std::max(c.ch * 7 / 100, 20);
     SIZE sz = hui::ConsentSize(unit);
     if (sz.cx > c.cw * 9 / 10) unit = unit * (c.cw * 9 / 10) / sz.cx;
@@ -1744,7 +1753,7 @@ void ConsentPoll() {
     else {
         RECT cr;
         GetClientRect(g_game, &cr);
-        if (cr.right != g_cw || cr.bottom != g_ch) {  // the window changed: draw it again
+        if (cr.right != g_cw || cr.bottom != g_ch || prompts::Shown() != g_c_device) {  // changed: draw it again
             g_cw = cr.right;
             g_ch = cr.bottom;
             DrawConsent();
@@ -1815,6 +1824,11 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
         return true;
     }
     if (!g_net_timer && netplay::Active()) StartNetTimer();
+    if ((msg == WM_KEYDOWN || msg == WM_LBUTTONDOWN) && (g_active || g_consent)) {  // the game itself is not reading
+#ifndef __ANDROID__
+        input::Used(input::Device::Keyboard);
+#endif
+    }
     if (msg == kShowConsent) {
         if (!g_consent && MakeWindow()) {
             g_consent = true;

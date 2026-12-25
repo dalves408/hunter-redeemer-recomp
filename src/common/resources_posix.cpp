@@ -10,10 +10,13 @@
     extern "C" const unsigned char name[], name##_end[]
 EMBED(hr_ui_strip, "ui_strip.bmp");
 EMBED(hr_ui_glyph, "ui_glyph.bmp");
+EMBED(hr_prompts, "prompts.bin");
 
 const unsigned char* HostResource(int id, size_t* size) {
-    const unsigned char* at = id == IDB_UI_STRIP ? hr_ui_strip : id == IDB_UI_GLYPH ? hr_ui_glyph : nullptr;
-    const unsigned char* end = id == IDB_UI_STRIP ? hr_ui_strip_end : hr_ui_glyph_end;
+    const unsigned char *at = nullptr, *end = nullptr;
+    if (id == IDB_UI_STRIP) at = hr_ui_strip, end = hr_ui_strip_end;
+    if (id == IDB_UI_GLYPH) at = hr_ui_glyph, end = hr_ui_glyph_end;
+    if (id == IDR_PROMPTS) at = hr_prompts, end = hr_prompts_end;
     *size = at ? size_t(end - at) : 0;
     return at;
 }

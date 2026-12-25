@@ -12,11 +12,12 @@ An unofficial native Windows port of the original Xbox game *Hunter: The Reckoni
 
 - Runs natively on Windows 10 and 11 (64-bit): one executable and its shader compiler, nothing to install, nothing
   compiled on your PC
-- **Render scale** 1x (the Xbox's 480 lines) to 5x, SMAA Ultra anti-aliasing, anisotropic filtering
+- **Render scale** 1x (the Xbox's 480 lines) to 5x, or the screen's own resolution, SMAA Ultra anti-aliasing, anisotropic filtering
 - **True widescreen** (16:9, 16:10, 21:9): gameplay drawn wide with the game's own cameras widened, the HUD kept in
   shape; the main menu filled edge to edge; movies and menus framed without stretching
 - **Frame rate** 30, 60, screen refresh or uncapped; VSync; fullscreen or a movable window (F11 or Alt+Enter)
 - Gamepads through SDL3 (Xbox, PlayStation, Switch; hot plug, rumble), or keyboard and mouse (aim at the cursor; a red crosshair in play)
+- **Button prompts** follow what you play with: Xbox, PlayStation or Nintendo buttons, or the keys
 - **Online play** for up to 4 players on up to 4 PCs (lockstep, as on one Xbox): a lobby with chat (keyboard, a
   pad's letter wheel, or your phone), couch players on each PC, everyone plays on the host's saves
 - The game's **Xbox Live costume packs** load from `hdd\E\TDATA`, and new ones can be made (`docs/DLC.md`,
@@ -150,7 +151,7 @@ fits.
 **Esc** asks "Do you want to quit?". **F1** (or Back + Start on a gamepad) opens the settings, in two tabs (Tab,
 Page Up/Down or the triggers switch them):
 
-- **VIDEO**: render scale (1x, the Xbox's 480 lines, to 5x), display mode (Windowed or Fullscreen), widescreen (on by
+- **VIDEO**: render scale (1x, the Xbox's 480 lines, to 5x, or Match the screen), display mode (Windowed or Fullscreen), widescreen (on by
   default: gameplay is drawn as wide as the screen, at full sharpness, the game's own cameras widened so more shows at
   the sides and the HUD kept 4:3 in the middle; in-engine cutscenes, drawn 16:9 in the console's 4:3 frame, are cut
   to that band to fill the screen; movies, the legal screens, menus and the character select stay 4:3, cut only to
@@ -158,7 +159,8 @@ Page Up/Down or the triggers switch them):
   `sdk/runtime/gpu/d3d11.cpp`), VSync, frame rate
   (30, 60, Screen refresh, Uncapped), anti-aliasing (Off or SMAA Ultra), anisotropic filtering, hi-res textures (when a
   pack is installed).
-- **CONTROLS**: keyboard and mouse on or off, vibration, and the key list.
+- **CONTROLS**: keyboard and mouse on or off, button prompts (matching the device used last, or always Xbox,
+  PlayStation, Nintendo or keyboard), vibration, and the key list.
 
 The menus also take the mouse: point to choose, click a row or its < > arrows, click the tabs, the wheel moves up
 and down and the right button closes. The game pauses and goes quiet while a menu is open; changes apply at once and are saved. **Config.exe** shows the

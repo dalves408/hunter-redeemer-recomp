@@ -95,6 +95,7 @@ JNIEXPORT void JNICALL Java_org_hunterredeemer_recomp_TouchPad_nativeTouch(JNIEn
     g_right = Pack(rx, ry);
     uint32_t down = uint32_t(buttons & 0xFF) | uint32_t(analog & 0xFF) << 16;
     g_pressed |= down & ~g_buttons.exchange(down);
+    if (down || lx || ly || rx || ry) input::Used(input::Device::Touch);
 }
 
 JNIEXPORT jint JNICALL Java_org_hunterredeemer_recomp_TouchPad_nativeState(JNIEnv*, jclass, jboolean shown) {

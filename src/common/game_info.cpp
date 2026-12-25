@@ -14,6 +14,7 @@ void Init();
 
 // src/common/test_pad.cpp: XBE_PAD_SCRIPT, controller 1 from a script for testing
 #include "core/input.h"
+#include "prompts.h"
 #include "touch_pad.h"
 namespace testpad {
 void Pad(int port, input::Pad& p);
@@ -92,4 +93,8 @@ const app::GameInfo app::kGame = {
     .present = overlay::Present,                    // each Swap on the title's thread: the menus pause here
     .four_by_three = true,                          // Redeemer draws 4:3 only: shown 4:3 with bars, never stretched
     .typing = overlay::Typing,                      // text is being typed: Android shows its keyboard
+    .art_size = prompts::ArtSize,                   // the button prompts, as the device in use has them
+    .art = prompts::Art,
+    .art_now = prompts::ArtNow,
+    .art_image = prompts::ArtImage,
 };

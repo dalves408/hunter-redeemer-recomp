@@ -82,6 +82,7 @@ final class TouchPad extends View {
 
     TouchPad(Context c) {
         super(c);
+        mAway = padThere();
         mDensity = c.getResources().getDisplayMetrics().density;
         mPrefs = c.getSharedPreferences("touch", Context.MODE_PRIVATE);
         mEdge.setStyle(Paint.Style.STROKE);
@@ -168,6 +169,16 @@ final class TouchPad extends View {
         mB = c != null ? c.getSafeInsetBottom() : 0;
         layout();
         return super.onApplyWindowInsets(in);
+    }
+
+    /* a handheld's own buttons, or a controller already connected: hidden until the screen is touched */
+    private static boolean padThere() {
+        int pad = InputDevice.SOURCE_GAMEPAD, stick = InputDevice.SOURCE_JOYSTICK;
+        for (int id : InputDevice.getDeviceIds()) {
+            InputDevice d = InputDevice.getDevice(id);
+            if (d != null && !d.isVirtual() && (d.getSources() & pad) == pad && (d.getSources() & stick) == stick) return true;
+        }
+        return false;
     }
 
     // ---- the game's side ----------------------------------------------------------------------------------------

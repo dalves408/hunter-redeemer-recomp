@@ -7,6 +7,10 @@
 #include <utility>
 #include <vector>
 
+namespace gpu::texturedumper {
+struct Image;
+}
+
 namespace input {
 struct Pad;
 }
@@ -20,7 +24,7 @@ inline constexpr uint32_t kFpsCapRefresh = 1;  // fps_cap: the monitor's refresh
 struct Settings {
     DisplayMode display_mode = DisplayMode::Fullscreen;  // at the desktop size unless width and height are set
     uint32_t width = 0, height = 0;  // 0 is the desktop mode
-    uint32_t render_scale = 1;       // 1 to 5 times the Xbox's 480 lines
+    uint32_t render_scale = 1;       // 1 to 5 times the Xbox's 480 lines, 0 the screen's own
     uint32_t fps_cap = 60;           // 0 unlimited, kFpsCapRefresh the monitor's refresh rate
     bool vsync = true;
     uint32_t aniso = 0;              // 0 as the game asks
@@ -31,6 +35,7 @@ struct Settings {
     bool rumble = true;              // controller vibration
     bool widescreen = true;          // a 4:3 game drawn wider to fill the screen (its hooks widen the cameras)
     bool keyboard = true;            // keyboard and mouse play as controller 1, beside a pad there
+    uint32_t button_prompts = 0;     // the buttons shown: 0 the device in use, 1 Xbox, 2 PlayStation, 3 Nintendo, 4 keys
     bool memory_cards = false;       // offline: a memory unit in each controller (memcard.h; online: the guests' saves)
     std::string join_ip;                   // co-op: a host past the LAN the system link search also asks
     // online play (F1's ONLINE tab, lobby.h)
@@ -154,6 +159,11 @@ struct GameInfo {
     // never stretched
     bool four_by_three = false;
     int (*typing)() = nullptr;     // window thread: the lower edge of the text being typed, in the window; 0: none
+    // pictures drawn in place of textures of the game, changing as it runs (button prompts); render thread
+    bool (*art_size)(uint32_t w, uint32_t h) = nullptr;  // a texture this large may be one
+    int (*art)(uint64_t key) = nullptr;                  // which one it is, by texturedumper::Key; -1 none
+    uint32_t (*art_now)(int which) = nullptr;            // the picture to draw for it now, 0 the texture as it is
+    bool (*art_image)(uint32_t picture, gpu::texturedumper::Image& out) = nullptr;
 };
 extern const GameInfo kGame;
 

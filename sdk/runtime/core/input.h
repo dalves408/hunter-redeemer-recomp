@@ -3,6 +3,12 @@
 
 namespace input {
 
+// what the player holds, for button prompts. Nintendo's own pads are read by position: the console's A is the bottom
+// button, marked B. NintendoLetters: a pad laid out like those that reports letters, there it is the one marked A
+enum class Device : uint8_t { Xbox, PlayStation, Nintendo, NintendoLetters, Keyboard, Touch };
+Device LastDevice();  // the one used last; before any was, what is plugged in
+void Used(Device d);
+
 // the console controller's report, analog buttons are 0-255
 struct Pad {
     bool connected = false;

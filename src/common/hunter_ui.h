@@ -22,7 +22,7 @@ namespace hui {
 // --- the settings ---------------------------------------------------------------------------------------------------
 
 struct UiSettings {
-    int scale = 1;          // render_scale, 1 to 5 times the Xbox's 480 lines
+    int scale = 1;          // render_scale, 1 to 5 times the Xbox's 480 lines, 0 the screen's own
     bool fullscreen = true;  // display_mode fullscreen (at the desktop size), else windowed
     bool widescreen = true;  // drawn as wide as the screen (Hor+), else 4:3 with bars
     bool vsync = true;
@@ -31,12 +31,13 @@ struct UiSettings {
     uint32_t aniso = 0;      // 0 as the game asks, 2, 4, 8, 16
     bool textures = true;    // custom_textures
     bool keyboard = true;
+    int prompts = 0;         // button_prompts: 0 the device in use, 1 Xbox, 2 PlayStation, 3 Nintendo, 4 the keys
     bool rumble = true;      // vibration
     int share = -1;          // share_shaders: -1 not asked yet (the game asks at its next start), 0 off, 1 on
     int aim = 7;             // aim_assist in tenths of the game's own: 0 off to 10 the original game's
 };
 
-enum Item { kScale, kMode, kWide, kVsync, kFps, kAa, kAniso, kTextures, kKeyboard, kRumble, kAim, kShare, kItems };
+enum Item { kScale, kMode, kWide, kVsync, kFps, kAa, kAniso, kTextures, kKeyboard, kPrompts, kRumble, kAim, kShare, kItems };
 enum Page { kVideo, kControls, kPages };
 extern const char* const kPageName[kPages];
 extern const std::vector<int> kPageItems[kPages];
@@ -157,6 +158,7 @@ void DrawDialog(Surface& s, Dialog& d, int x, int y, int u);
 struct Consent {
     int hover = -1;  // the card under the mouse: 0 YES, 1 NO
     RECT rect{}, card[2]{};  // drawn here: the whole, YES, NO
+    const uint32_t* icon[2] = {};  // the buttons for them, 128 x 128 BGRA; null: an Xbox pad's A and B
 };
 SIZE ConsentSize(int u);
 void DrawConsent(Surface& s, Consent& c, int x, int y, int u);
