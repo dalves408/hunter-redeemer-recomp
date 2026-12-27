@@ -47,6 +47,9 @@ void Load() {
         if (mode == kModes[i]) s.display_mode = DisplayMode(i);
     // fullscreen at the desktop size is the borderless window; the menu offers Fullscreen and Windowed
     if (s.display_mode == DisplayMode::Borderless) s.display_mode = DisplayMode::Fullscreen;
+#ifdef __ANDROID__
+    s.display_mode = DisplayMode::Fullscreen;  // no windows there, whatever an older version saved
+#endif
     s.width = t["width"].value_or(s.width);
     s.height = t["height"].value_or(s.height);
     s.render_scale = std::clamp(t["render_scale"].value_or(s.render_scale), 0u, 5u);
@@ -59,7 +62,9 @@ void Load() {
     s.smaa = t["anti_aliasing"].value_or(std::string(s.smaa ? "smaa_ultra" : "off")) == "smaa_ultra";
     s.rumble = t["vibration"].value_or(s.rumble);
     s.button_prompts = std::clamp(t["button_prompts"].value_or(s.button_prompts), 0u, 4u);
+#ifndef __ANDROID__  // always on there
     s.widescreen = t["widescreen"].value_or(s.widescreen);
+#endif
     s.keyboard = t["keyboard"].value_or(s.keyboard);
     s.memory_cards = t["memory_cards"].value_or(s.memory_cards);
     s.join_ip = t["join_ip"].value_or(s.join_ip);

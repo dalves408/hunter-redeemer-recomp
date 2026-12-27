@@ -471,3 +471,8 @@ HRESULT D3D11CreateDevice(IDXGIAdapter* adapter, D3D_DRIVER_TYPE type, HMODULE, 
 HRESULT D3DCompile(const void* src, SIZE_T size, LPCSTR name, const D3D_SHADER_MACRO* macros, ID3DInclude* include,
                    LPCSTR entry, LPCSTR target, UINT flags1, UINT flags2, ID3DBlob** code, ID3DBlob** err);
 HRESULT D3DCreateBlob(SIZE_T size, ID3DBlob** out);
+
+#include <filesystem>
+namespace app {
+std::filesystem::path ShippedDir();  // posix/window.cpp: where the lists that come with the game are
+}

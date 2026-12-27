@@ -1367,9 +1367,13 @@ void D3D11Backend::RecordKey(uint8_t kind, const void* data, size_t size) {
 }
 
 void D3D11Backend::StartShaderBuild() {
-    std::filesystem::path dir = app::ExeDir();
+    std::filesystem::path dir = app::CacheDir();
     std::vector<KeyRecord> shipped, local;
+#ifdef _WIN32
     ReadKeys(dir / "shader_keys.bin", shipped);
+#else
+    ReadKeys(app::ShippedDir() / "shader_keys.bin", shipped);
+#endif
     // the newest list the project published since this release, fetched by the game (src/common/shader_share.cpp)
     // or put here by the player; counted as shipped
     size_t from_release = shipped.size();
@@ -1480,7 +1484,7 @@ void D3D11Backend::StartShaderBuild() {
 
 int D3D11Backend::BuildOnlineKeys() {
     std::vector<KeyRecord> online, fresh;
-    ReadKeys(app::ExeDir() / "shader_keys_online.bin", online);
+    ReadKeys(app::CacheDir() / "shader_keys_online.bin", online);
     {
         std::lock_guard lock(cache_mu_);
         for (KeyRecord& r : online)
@@ -1632,7 +1636,7 @@ constexpr uint32_t kCacheVersion = 101;  // SPIR-V (posix/spirv_blob.h)
 #endif
 
 void D3D11Backend::LoadShaderCache() {
-    std::filesystem::path path = app::ExeDir() / "shaders.cache";
+    std::filesystem::path path = app::CacheDir() / "shaders.cache";
     bool fresh = true;
     if (FILE* in = _wfopen(path.c_str(), L"rb")) {
         char magic[8] = {};

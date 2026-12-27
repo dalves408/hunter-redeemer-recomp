@@ -1,0 +1,22 @@
+#!/bin/sh
+# Hunter: The Reckoning - Redeemer for Linux and Steam Deck. The game, its saves, settings and logs are kept beside the
+# AppImage (or in this folder, unpacked: the .tar.gz), and under Recomp Launcher in its data folder for the game.
+# HR_HOME=<folder> puts them elsewhere.
+#   --prepare --game=<disc image or folder> --out=<folder>   copies the game's files there, without a window
+HERE=$(dirname "$(readlink -f "$0")")
+if [ -z "$HR_HOME" ]; then
+    # APPIMAGE can also be that of the program this was started from (a launcher)
+    if [ -n "$RECOMPLAUNCHER_DATA" ]; then
+        HR_HOME=$RECOMPLAUNCHER_DATA
+    elif [ "$RECOMPLAUNCHER" != 1 ] && [ -n "$APPIMAGE" ] && [ "$APPDIR" = "$HERE" ]; then
+        HR_HOME=$(dirname "$APPIMAGE")
+        export HR_APPIMAGE="$APPIMAGE"  # Setup, when there is no game yet (src/common/setup_linux.cpp)
+    else
+        HR_HOME=$HERE
+    fi
+    [ -w "$HR_HOME" ] || HR_HOME=${XDG_DATA_HOME:-$HOME/.local/share}/HunterRedeemer
+fi
+[ "$1" = --prepare ] || mkdir -p "$HR_HOME" || exit 1
+export HR_HOME
+export SDL_APP_ID=${SDL_APP_ID:-hunter-redeemer-recomp}
+exec "$HERE/usr/bin/HunterRedeemer" "$@"

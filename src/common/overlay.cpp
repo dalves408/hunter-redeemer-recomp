@@ -3,7 +3,7 @@
 // and sees its controllers idle; changes apply at once and are saved to settings.toml.
 //
 //   Esc            "Do you want to quit?" NO / YES (Left/Right or Tab, Enter, Y/N; Esc closes)
-//   F1             SETTINGS, two tabs (VIDEO, CONTROLS): Up/Down choose (up from the first row: the tabs),
+//   F1             SETTINGS, its tabs (VIDEO, CONTROLS, ONLINE, EXTRAS): Up/Down choose (up from the first row: the tabs),
 //                  Left/Right change, Tab or Page Up/Down switch tabs, Enter confirms; F1 or Esc closes
 //   F11, Alt+Enter fullscreen <-> windowed
 //   Gamepad        Back + Start opens SETTINGS; D-pad or left stick, A confirms, B or Start closes, the triggers
@@ -24,6 +24,9 @@
 #ifdef _WIN32
 #include <netfw.h>
 #include <shellapi.h>
+#include <shobjidl.h>
+#else
+#include <SDL3/SDL.h>
 #endif
 
 #include <algorithm>
@@ -37,6 +40,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iterator>
 #include <mutex>
 #include <thread>
@@ -47,6 +51,7 @@
 #include "audio/audio.h"
 #include "core/input.h"
 #include "core/log.h"
+#include "dlc.h"
 #include "gpu/backend.h"
 #include "hunter_ui.h"
 #include "phone_chat.h"
@@ -106,6 +111,7 @@ constexpr UINT_PTR kNetTimer = 0x4E54;       // online play: the lobby, the scre
 // a row: a setting (hui::Item) or one of the menu's own actions
 constexpr int kClose = 100, kQuit = 101;
 constexpr int kTouch = 102, kTouchEdit = 103;  // Android, CONTROLS: the on-screen controls
+constexpr int kDlc = 104, kDlcRestart = 105, kDlcPack = 110;  // EXTRAS: install, restart, the packs in place
 constexpr int kSlots = 10;  // the panel's height in rows, whichever tab is shown
 using hui::kControls;
 using hui::kPages;
@@ -115,17 +121,34 @@ struct Entry {
     int item, slot;
 };
 // the ONLINE tab is the menu's own (config.exe shows the first two)
-constexpr int kOnline = 2, kTabs = 3;
+constexpr int kOnline = 2, kExtras = 3, kTabs = 4;
 enum : int {
     kORole = 200, kOName, kOPlayers, kOAddr, kOPort, kOMine, kOFirewall, kOSearch, kOOpen, kOMessage, kOStart,
     kOLeaveLobby, kOBack, kOLeaveGame, kOPhone, kOSeat = 220, kOLine = 230
 };
 std::vector<Entry> OnlineRows();
+
+// EXTRAS: costume packs from a .zip the player chooses. The file picker and the work are on other threads; the menu
+// steps aside for the picker and draws again when g_dlc_rev moves
+enum { kDlcIdle, kDlcPicking, kDlcWorking };
+std::atomic<int> g_dlc{kDlcIdle}, g_dlc_rev{0};
+std::atomic<bool> g_dlc_new{false};  // packs were added since the start: the game lists them at its next one
+std::mutex g_dlc_lock;
+std::string g_dlc_note;               // under g_dlc_lock
+std::vector<std::string> g_dlc_packs;  // window thread
+int g_dlc_seen = 0;                    // window thread: g_dlc_rev as drawn
+
 std::vector<Entry> PageRows(int page) {
     if (page == kOnline) return OnlineRows();
     std::vector<Entry> rows;
     int slot = 0;
-    for (int item : hui::kPageItems[page]) rows.push_back({item, slot++});
+    if (page == kExtras) {
+        rows.push_back({kDlc, slot++});
+        if (g_dlc_new) rows.push_back({kDlcRestart, slot++});
+        for (int i = 0; i < std::max(1, int(g_dlc_packs.size())) && slot < kSlots - 2; i++) rows.push_back({kDlcPack + i, slot++});
+    } else {
+        for (int item : hui::kPageItems[page]) rows.push_back({item, slot++});
+    }
 #ifdef __ANDROID__
     if (page == kControls) {
         rows.push_back({kTouch, slot++});
@@ -157,7 +180,7 @@ struct Hits {
     bool dialog = false;
     std::vector<std::pair<int, hui::Row>> rows;  // the row's index in PageRows, and where it went
     std::vector<std::pair<int, RECT>> buttons;   // chat buttons: the row each stands for
-    RECT tabs[3]{};
+    RECT tabs[kTabs]{};
     RECT answers[2]{};                           // the quit question's NO and YES
 } g_hits;
 POINT g_mouse_last{-1, -1};
@@ -176,7 +199,8 @@ bool TexturesInstalled() {
     return std::filesystem::is_directory(app::ExeDir() / "textures" / "replacement", ec);
 }
 
-hui::UiSettings Ui() {
+}  // namespace
+hui::UiSettings Ui() {  // Linux: also the settings outside the game (setup_linux.cpp)
     const app::Settings& s = app::Get();
     hui::UiSettings u;
     u.scale = int(s.render_scale);
@@ -195,6 +219,7 @@ hui::UiSettings Ui() {
     return u;
 }
 
+namespace {
 int Rows() { return int(PageRows(g_page).size()); }
 int ItemAt(int row) { return PageRows(g_page)[row].item; }
 bool Disabled(int item) { return item == hui::kTextures && !TexturesInstalled(); }
@@ -202,6 +227,7 @@ int Count(int item) { return item < hui::kItems ? hui::Count(item, TexturesInsta
 
 // every change applies at once: the renderer, pacing and input read the settings each frame; the display mode is
 // applied by the window thread
+}  // namespace
 void Step(int item, int dir) {
     hui::UiSettings u = Ui();
     hui::Step(item, u, dir, TexturesInstalled());
@@ -236,6 +262,7 @@ void Step(int item, int dir) {
     }
     app::Save();
 }
+namespace {
 
 #ifdef _WIN32
 LRESULT CALLBACK MenuProc(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -254,6 +281,112 @@ LRESULT CALLBACK MenuProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcA(h, m, w, l);
 }
 #endif
+
+void DlcDone(int state, const std::string& note) {
+    {
+        std::lock_guard lock(g_dlc_lock);
+        g_dlc_note = note;
+    }
+    if (!note.empty()) LOGR("costume packs: %s", note.c_str());
+    g_dlc = state;
+    g_dlc_rev++;
+}
+
+constexpr size_t kZipMost = 512u << 20;
+const char* const kZipBig = "That file is too big to be a costume pack.";
+const char* const kZipUnread = "That file could not be read.";
+
+void DlcInstall(const std::vector<uint8_t>& zip) {
+    dlc::Result r = dlc::InstallZip(zip, app::ExeDir());
+    if (r.added) g_dlc_new = true;
+    DlcDone(kDlcIdle, r.message);
+}
+
+// window thread
+void DlcPick() {
+    if (g_dlc != kDlcIdle) return;
+    DlcDone(kDlcPicking, "");
+#ifdef _WIN32
+    std::thread([game = g_game] {
+        HRESULT co = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        std::filesystem::path path;
+        IFileOpenDialog* dlg = nullptr;
+        if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg)))) {
+            DWORD opts = 0;
+            dlg->GetOptions(&opts);
+            dlg->SetOptions(opts | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST | FOS_FILEMUSTEXIST | FOS_NOCHANGEDIR);
+            COMDLG_FILTERSPEC types[] = {{L"Zip files (*.zip)", L"*.zip"}, {L"All files", L"*.*"}};
+            dlg->SetFileTypes(2, types);
+            dlg->SetTitle(L"The zip with the costume packs");
+            IShellItem* item = nullptr;
+            if (SUCCEEDED(dlg->Show(game)) && SUCCEEDED(dlg->GetResult(&item))) {
+                PWSTR name = nullptr;
+                if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &name))) {
+                    path = name;
+                    CoTaskMemFree(name);
+                }
+                item->Release();
+            }
+            dlg->Release();
+        }
+        if (SUCCEEDED(co)) CoUninitialize();
+        if (path.empty()) return DlcDone(kDlcIdle, "");
+        DlcDone(kDlcWorking, "");
+        std::error_code ec;
+        uintmax_t size = std::filesystem::file_size(path, ec);
+        if (ec) return DlcDone(kDlcIdle, kZipUnread);
+        if (size > kZipMost) return DlcDone(kDlcIdle, kZipBig);
+        std::vector<uint8_t> zip(size_t(size), 0);
+        std::ifstream f(path, std::ios::binary);
+        if (!f.read(reinterpret_cast<char*>(zip.data()), std::streamsize(size))) return DlcDone(kDlcIdle, kZipUnread);
+        DlcInstall(zip);
+    }).detach();
+#else
+    static const SDL_DialogFileFilter kinds[] = {{"Zip files", "zip"}, {"All files", "*"}};
+    SDL_ShowOpenFileDialog([](void*, const char* const* files, int) {
+        if (!files)
+            return DlcDone(kDlcIdle, "This " THIS_DEVICE " has no file picker. Unpack the zip into the game's hdd/E/TDATA folder "
+                                     "instead and start the game again.");
+        if (!*files) return DlcDone(kDlcIdle, "");
+        DlcDone(kDlcWorking, "");
+        std::thread([path = std::string(*files)] {
+            SDL_IOStream* f = SDL_IOFromFile(path.c_str(), "rb");  // Android: a content:// address
+            if (!f) return DlcDone(kDlcIdle, kZipUnread);
+            std::vector<uint8_t> zip;
+            size_t have = 0;
+            while (have <= kZipMost) {
+                zip.resize(have + (4 << 20));
+                size_t got = SDL_ReadIO(f, zip.data() + have, zip.size() - have);
+                if (!got) break;
+                have += got;
+            }
+            bool bad = SDL_GetIOStatus(f) == SDL_IO_STATUS_ERROR;
+            SDL_CloseIO(f);
+            zip.resize(have);
+            if (bad) return DlcDone(kDlcIdle, kZipUnread);
+            if (have > kZipMost) return DlcDone(kDlcIdle, kZipBig);
+            DlcInstall(zip);
+        }).detach();
+    }, nullptr, nullptr, kinds, 2, nullptr, false);
+#endif
+}
+
+void DlcRow(int item, hui::Row& r) {
+    if (item == kDlc) {
+        r.label = "Install DLC from a zip file";
+        r.value = g_dlc == kDlcWorking ? "Installing ..." : "Choose a file";
+    } else if (item == kDlcRestart) {
+        r.label = "Restart the game to use it";
+        r.value = g_armed && r.selected ? "Unsaved progress is lost: press again" : "Restart";
+    } else if (g_dlc_packs.empty()) {
+        r.label = "Costume packs";
+        r.value = "None installed";
+        r.disabled = true;
+    } else {
+        r.label = g_dlc_packs[item - kDlcPack];
+        r.value = "Installed";
+    }
+}
 
 // a DIB the size of the game's client area, dimmed, for the layered window
 struct Canvas {
@@ -561,7 +694,7 @@ bool ChatMode() { return g_page == kOnline && (netplay::Active() || lobby::GetSt
 
 // rows only shown: the cursor skips them
 bool Shown(int item) {
-    return item == kOMine || (item >= kOSeat && item < kOSeat + 4) || (item >= kOLine && item < kOLine + 3);
+    return item == kOMine || (item >= kDlcPack && item < kORole) || (item >= kOSeat && item < kOSeat + 4) || (item >= kOLine && item < kOLine + 3);
 }
 
 void OnlineRow(int item, hui::Row& r) {
@@ -1108,8 +1241,9 @@ void NetTick() {
         std::string addr, msg;
         if (lobby::FindResult(addr, msg) == 2) {
             g_searching = false;
-            g_online_note = msg;
-            if (!addr.empty()) {
+            bool in = lobby::GetState() != lobby::kOff;  // joined meanwhile: the lobby's own lines stand
+            if (!in) g_online_note = msg;
+            if (!in && !addr.empty()) {
                 app::Get().online_address = addr;
                 app::Save();
             }
@@ -1189,7 +1323,7 @@ void DrawSettings() {
     hui::UiSettings u = Ui();
     bool tex = TexturesInstalled();
     p.tab = g_page;
-    p.tabs = {"VIDEO", "CONTROLS", "ONLINE"};
+    p.tabs = {"VIDEO", "CONTROLS", "ONLINE", "EXTRAS"};
     p.tab_focus = g_sel < 0;
     p.slots = kSlots;
     auto rows = PageRows(g_page);
@@ -1206,7 +1340,7 @@ void DrawSettings() {
             r.value = MENU_KEYS;
         } else if (item == kQuit) {
             r.label = "Quit game";
-            r.value = g_armed ? "Press again to quit" : EXIT_TO;
+            r.value = g_armed && r.selected ? "Press again to quit" : EXIT_TO;
         } else if (item == kTouch) {
             r.label = "On-screen controls";
             r.value = touchpad::g_on ? "On" : "Off";
@@ -1214,6 +1348,8 @@ void DrawSettings() {
         } else if (item == kTouchEdit) {
             r.label = "Customize on-screen controls";
             r.value = "Move, size and choose";
+        } else if (item >= kDlc && item < kORole) {
+            DlcRow(item, r);
         } else if (item >= kORole) {
             OnlineRow(item, r);
         } else {
@@ -1243,6 +1379,12 @@ void DrawSettings() {
     if (g_page == kOnline) {
         p.hint = OnlineHint();
         p.hint_alert = g_edit || !g_online_note.empty() || g_fw == kFwBlocked;
+    } else if (g_page == kExtras) {
+        std::lock_guard lock(g_dlc_lock);
+        p.hint = !g_dlc_note.empty() ? g_dlc_note
+                                     : "Choose a zip with the game's Xbox Live costume packs, whatever it is called. At character "
+                                       "select, Up/Down on a hunter changes costume.";
+        p.hint_alert = !g_dlc_note.empty();
     } else if (g_page == kControls) {
         p.keys_slot = int(rows.size()) - 2;  // under the settings rows, Close and Quit apart
         p.keys_on = u.keyboard;
@@ -1264,7 +1406,7 @@ void DrawSettings() {
     hui::DrawPanel(s, p, x, y, unit);
     hui::Opaque(s, p.rect);
     g_hits = {};
-    for (int t = 0; t < 3; t++) g_hits.tabs[t] = p.tab_rect[t];
+    for (int t = 0; t < kTabs; t++) g_hits.tabs[t] = p.tab_rect[t];
     if (ChatMode()) {
         int b = 0;
         for (int i = 0; i < int(rows.size()) && b < int(p.buttons.size()); i++)
@@ -1469,6 +1611,7 @@ void SetPage(int page) {
     g_edit = 0;
     g_leave_armed = false;
     if (g_page == kOnline) StartNetTimer();
+    if (g_page == kExtras) g_dlc_packs = dlc::Installed(app::ExeDir());
     DrawSettings();
 }
 
@@ -1501,6 +1644,12 @@ void Change(int row, int dir) {
             ShowWindow(g_win, SW_HIDE);
             return;
         }
+    } else if (i == kDlc) {
+        g_armed = false;
+        if (!dir) DlcPick();
+    } else if (i == kDlcRestart) {
+        if (!dir && g_armed) lobby::RestartOffline();
+        if (!dir) g_armed = true;
     } else if (Count(i)) {
         Step(i, dir ? dir : 1);
         g_armed = false;
@@ -1564,6 +1713,7 @@ void EndTouchEdit() {
 }
 
 void MenuKey(WPARAM w, bool repeat) {
+    if (g_dlc == kDlcPicking) return;  // the keys are the file picker's
     if (touchpad::Editing()) {
         if (w == VK_ESCAPE && !repeat) EndTouchEdit();
         return;
@@ -1777,6 +1927,16 @@ void Tick() {
         return;
     }
     if (g_active) {
+        if (g_dlc == kDlcPicking) {
+            if (g_win && IsWindowVisible(g_win)) ShowWindow(g_win, SW_HIDE);
+            g_pad_valid = false;
+            return;
+        }
+        if (int rev = g_dlc_rev; rev != g_dlc_seen) {
+            g_dlc_seen = rev;
+            if (g_page == kExtras) g_dlc_packs = dlc::Installed(app::ExeDir());
+            g_cw = 0;  // drawn again below
+        }
         if (!IsIconic(g_game) && !touchpad::Editing()) {
             if (g_win && !IsWindowVisible(g_win)) {
                 ShowWindow(g_win, SW_SHOWNOACTIVATE);
@@ -1920,6 +2080,7 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
     bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     bool repeat = (lp & (1L << 30)) != 0;
     *result = 0;
+#ifndef __ANDROID__
     // F11 or Alt+Enter: fullscreen <-> windowed, saved (the F1 menu shows it)
     bool alt_enter = wp == VK_RETURN && (lp & (1L << 29));
     if (wp == VK_F11 || alt_enter) {
@@ -1933,6 +2094,7 @@ bool Message(void* hwnd, uint32_t msg, uintptr_t wp, intptr_t lp, intptr_t* resu
         }
         return true;
     }
+#endif
     if (wp == VK_F1) {
         if (down && !repeat) {
             if (!g_active) Open(true);

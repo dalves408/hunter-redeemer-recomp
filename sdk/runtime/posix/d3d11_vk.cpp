@@ -1198,7 +1198,7 @@ VkBlendOp Bop(D3D11_BLEND_OP o) {
     }
 }
 
-std::filesystem::path CachePath() { return app::ExeDir() / "vulkan.cache"; }
+std::filesystem::path CachePath() { return app::CacheDir() / "vulkan.cache"; }
 
 void SavePipelines() {
     static std::mutex mu;
@@ -3208,8 +3208,8 @@ std::vector<uint64_t> PipelineShaders() {
     std::lock_guard lock(g_ahead_mu);
     auto drawn = g_ahead;  // already, before the lists were read
     std::vector<PipeRecord> mine;
-    auto read = [&](const char* name, bool own) {
-        FILE* f = std::fopen((app::ExeDir() / name).c_str(), "rb");
+    auto read = [&](const std::filesystem::path& path, bool own) {
+        FILE* f = std::fopen(path.c_str(), "rb");
         if (!f) return size_t(0);
         char magic[8];
         uint32_t size = 0;
@@ -3229,11 +3229,11 @@ std::vector<uint64_t> PipelineShaders() {
         std::fclose(f);
         return n;
     };
-    read("pipelines.bin", false);
-    read("pipelines_online.bin", false);
-    size_t n = read("pipelines_local.bin", true);
+    read(app::ShippedDir() / "pipelines.bin", false);
+    read(app::CacheDir() / "pipelines_online.bin", false);
+    size_t n = read(app::CacheDir() / "pipelines_local.bin", true);
     bool fresh = !n || n > kPipesMost;
-    g_pipes_out = std::fopen((app::ExeDir() / "pipelines_local.bin").c_str(), fresh ? "wb" : "ab");
+    g_pipes_out = std::fopen((app::CacheDir() / "pipelines_local.bin").c_str(), fresh ? "wb" : "ab");
     if (g_pipes_out && fresh) {
         uint32_t size = sizeof(PipeRecord);
         std::fwrite(kPipesMagic, 8, 1, g_pipes_out);

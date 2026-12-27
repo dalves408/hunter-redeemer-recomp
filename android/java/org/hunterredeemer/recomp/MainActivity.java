@@ -4,6 +4,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.net.wifi.WifiManager;
 import android.os.Bundle;
+import android.view.Display;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowManager;
@@ -20,7 +21,7 @@ import java.util.Arrays;
 import org.libsdl.app.SDLActivity;
 import org.libsdl.app.SDLSurface;
 
-/* The game. The native side (sdk/runtime/posix/window.cpp, http.cpp) calls restart and request. */
+/* The game. The native side (sdk/runtime/posix/window.cpp, http.cpp) calls restart, slowScreen and request. */
 public class MainActivity extends SDLActivity {
     static final String EXTRA_ARGS = "args", EXTRA_PID = "pid";
     private WifiManager.MulticastLock mMulticast;
@@ -87,6 +88,21 @@ public class MainActivity extends SDLActivity {
         mSingleton.runOnUiThread(() -> {
             sTyping = bottom;
             place(mLayout.getRootWindowInsets());
+        });
+    }
+
+    /* native: whether the screen may run at 60 Hz, all that the frame limit needs. A screen that cannot keeps its own */
+    public static void slowScreen(boolean slow) {
+        mSingleton.runOnUiThread(() -> {
+            Display d = mSingleton.getDisplay();
+            if (d == null) return;
+            Display.Mode now = d.getMode(), pick = null;
+            for (Display.Mode m : d.getSupportedModes())
+                if (m.getPhysicalWidth() == now.getPhysicalWidth() && m.getPhysicalHeight() == now.getPhysicalHeight() &&
+                    Math.round(m.getRefreshRate()) == 60) pick = m;
+            WindowManager.LayoutParams p = mSingleton.getWindow().getAttributes();
+            p.preferredDisplayModeId = slow && pick != null ? pick.getModeId() : 0;  // 0: the system's choice
+            mSingleton.getWindow().setAttributes(p);
         });
     }
 

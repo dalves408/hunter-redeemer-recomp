@@ -197,6 +197,8 @@ std::filesystem::path ExeDir() {
     return std::filesystem::path(p).parent_path();
 }
 
+std::filesystem::path CacheDir() { return ExeDir(); }
+
 int Instance() {
     static const int n = [] {
         const wchar_t* p = std::wcsstr(GetCommandLineW(), L"--instance");
@@ -258,6 +260,7 @@ void Pace() {
 }  // namespace app
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
+    if (__argc > 1 && !std::wcscmp(__wargv[1], L"--prepare")) return app::Prepare({__wargv + 2, __wargv + __argc});
     SetUnhandledExceptionFilter(app::WriteCrashDump);
     std::signal(SIGABRT, [](int) { app::WriteCrashDump(nullptr); });
     // Windows 11 drops a process's 1 ms timer while its window is behind others or hidden, and may slow it down

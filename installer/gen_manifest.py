@@ -1,4 +1,4 @@
-"""Writes manifest.h for hunter_import: every file the game reads from the disc (path, size) and the SHA-256 of
+"""Writes manifest.h for the game's --prepare: every file the game reads from the disc (path, size) and the SHA-256 of
 default.xbe, taken from a known-good extracted copy of the disc.
 
     python -I installer/gen_manifest.py assets

@@ -14,6 +14,8 @@ void Init();
 
 // src/common/test_pad.cpp: XBE_PAD_SCRIPT, controller 1 from a script for testing
 #include "core/input.h"
+#include "core/log.h"
+#include "dlc.h"
 #include "prompts.h"
 #include "touch_pad.h"
 namespace testpad {
@@ -70,6 +72,15 @@ static void SaveMore(void* table) {
     t.insert_or_assign("aim_assist", double(std::lround(hunter::g_aim_assist * 10)) / 10);
 }
 
+static void Init() {
+    if (app::Instance() <= 1) {
+        std::vector<std::string> notes;
+        dlc::Organize(app::ExeDir(), notes);
+        for (const std::string& n : notes) LOGR("%s", n.c_str());
+    }
+    overlay::Init();
+}
+
 // what the runtime asks of the game; strings must be set, hooks may stay null
 const app::GameInfo app::kGame = {
     .title = L"Hunter: The Reckoning - Redeemer",  // window and splash
@@ -83,7 +94,7 @@ const app::GameInfo app::kGame = {
     .options = {},                                  // game settings kept in the settings file
     .load = LoadMore,                               // reads more from the settings file's toml::table
     .save = SaveMore,                               // writes more into it
-    .init = overlay::Init,                          // after the settings load, before the window and boot
+    .init = Init,                                   // after the settings load, before the window and boot
     .loaded = nullptr,                              // image in memory, before its entry point runs
     .window = mouseaim::Window,                     // the game window is up: the game's own cursor
     .message = MessageHook,                         // window messages first; true takes one (the cursor, Esc, F1)

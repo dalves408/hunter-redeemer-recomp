@@ -1,10 +1,10 @@
 ; Inno Setup script for the Hunter: The Reckoning - Redeemer recompilation (Windows 10/11, 64-bit).
-; Modelled on RedCard 2003's redcard_2003.iss. Build the game and the import tool first (scripts\build_installer.ps1),
+; Modelled on RedCard 2003's redcard_2003.iss. Build the game first (scripts\build_installer.ps1),
 ; then:
 ;   "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" /DAppVersion=... /DBuildDir=... /DImportDir=... installer\hunter_redeemer.iss
 ; Output: installer\Output\HunterRedeemer-Setup-<version>.exe
 ; Installs one executable. The game's own files are not included: Setup copies them from the player's disc image or
-; folder into {app}\assets with hunter_import.exe, which checks default.xbe and every file. If the game is already
+; folder into {app}\assets with the game's own --prepare (src/common/prepare.cpp), as Recomp Launcher does, which checks default.xbe and every file. If the game is already
 ; installed (its files are in place), Setup only updates the program files and does not ask for the disc.
 #ifndef AppVersion
 #define AppVersion "1.0.0"
@@ -38,6 +38,10 @@
 AppId={{{#GameGuid}}
 AppName={#AppName}
 AppVersion={#AppVersion}
+AppPublisher=dalves408/hunter-redeemer-recomp
+AppPublisherURL=https://github.com/dalves408/hunter-redeemer-recomp
+AppSupportURL=https://github.com/dalves408/hunter-redeemer-recomp/issues
+VersionInfoVersion={#AppVersion}
 DefaultDirName=C:\Games\Hunter Redeemer
 DefaultGroupName={#ShortcutName}
 DisableProgramGroupPage=yes
@@ -80,6 +84,7 @@ Source: "{#BuildDir}\hr_d3dcompiler_47.dll"; DestDir: "{app}"; Flags: ignorevers
 ; the settings outside the game, the same as its F1 menu
 Source: "{#BuildDir}\{#ConfigExe}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\resources\hunter_redeemer.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\sdk\THIRD_PARTY.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\resources\hunter_redeemer.ico"; DestDir: "{app}"; DestName: "{#IconFile}"; Flags: ignoreversion
 ; the shader keys: the game builds their shaders at its first start, behind a "PREPARING SHADERS" panel, so no scene
 ; stalls compiling them later (scripts/merge_shader_keys.py grows the list from players' logs)
@@ -88,8 +93,6 @@ Source: "shader_keys.bin"; DestDir: "{app}"; Flags: ignoreversion
 #endif
 ; RecompLauncher reads this (its Developer tools can also add an installed copy as a build)
 Source: "{#BuildDir}\recomplauncher.json"; DestDir: "{app}"; Flags: ignoreversion
-; the import tool only runs during setup; it is not installed
-Source: "{#ImportDir}\hunter_import.exe"; DestDir: "{tmp}"; Flags: ignoreversion deleteafterinstall
 #ifdef HasTextures
 ; the hi-res texture pack's download helper, run from Setup's temp folder when the texture task is chosen
 Source: "{#ImportDir}\hunter_texture_download.exe"; Flags: dontcopy
@@ -133,6 +136,7 @@ var
   SrcPage: TWizardPage;
   SrcEdit: TNewEdit;
   UpdateOnly, TasksShown: Boolean;
+  CostumePacks: Integer;
 
 #ifdef HasTextures
 #define TextureOptional
@@ -268,6 +272,9 @@ begin
       WizardSelectTasks('hires');
   end;
 #endif
+  if (CurPageID = wpFinished) and (CostumePacks > 0) then
+    WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 +
+      'Costume packs installed: ' + IntToStr(CostumePacks) + '. Press Up or Down on a hunter at character select.';
   if (CurPageID = wpFinished) and WantTexturePack and TexturePackInstalled then
     WizardForm.FinishedLabel.Caption := WizardForm.FinishedLabel.Caption + #13#10#13#10 +
       'The hi-res texture pack is installed (textures\replacement) and loads when the game starts. ' +
@@ -281,13 +288,22 @@ var
 begin
   if CurStep = ssInstall then
     UpdateOnly := GameFilesPresent(ExpandConstant('{app}'));
+  { Costume packs put anywhere under hdd, or in a TDATA folder beside the game, go where the game looks for them. The
+    game does the same at each start; its exit code is how many packs are in place. }
+  if CurStep = ssPostInstall then
+    if Exec(ExpandConstant('{app}\{#GameExe}'), '--prepare --dlc', ExpandConstant('{app}'), SW_HIDE,
+        ewWaitUntilTerminated, Code) and (Code > 0) and (Code < 1000) then
+    begin
+      CostumePacks := Code;
+      Log('Costume packs in place: ' + IntToStr(Code));
+    end;
   if (CurStep = ssPostInstall) and not UpdateOnly then
   begin
     WizardForm.StatusLabel.Caption := 'Copying the game files from your disc (about 1.9 GB, a minute or two)...';
     WizardForm.FilenameLabel.Caption := '';
-    if not Exec(ExpandConstant('{tmp}\hunter_import.exe'),
-        '--prepare ' + AddQuotes(Trim(SrcEdit.Text)) + ' ' + AddQuotes(ExpandConstant('{app}\assets')),
-        '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    if not Exec(ExpandConstant('{app}\{#GameExe}'),
+        '--prepare ' + AddQuotes('--game=' + Trim(SrcEdit.Text)) + ' ' + AddQuotes('--out=' + ExpandConstant('{app}\assets')),
+        ExpandConstant('{app}'), SW_HIDE, ewWaitUntilTerminated, Code) then
       Code := 99;
     if Code <> 0 then
     begin

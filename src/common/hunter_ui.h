@@ -129,6 +129,7 @@ struct Panel {
     bool hint_alert = false;     // in the accent colour (unsaved changes, a question)
     std::vector<Button> buttons; // config.exe: PLAY, SAVE, ...
     const Chat* chat = nullptr;  // set: the chat in place of the rows
+    bool light = false;          // light colours (Setup's window, unless the desktop is in dark mode)
     bool strip = true;           // Kaylie and the logo at the left
     std::vector<std::string> tabs;  // the tabs' names; empty: kPageName
     RECT rect{};                 // drawn here

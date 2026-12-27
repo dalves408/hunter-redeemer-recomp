@@ -31,7 +31,11 @@ namespace hui {
 // --- the settings ---------------------------------------------------------------------------------------------------
 
 const char* const kPageName[kPages] = {"VIDEO", "CONTROLS"};
-const std::vector<int> kPageItems[kPages] = {{kScale, kMode, kWide, kVsync, kFps, kAa, kAniso, kTextures},
+const std::vector<int> kPageItems[kPages] = {{kScale,
+#ifndef __ANDROID__  // always the whole screen there
+                                              kMode, kWide,
+#endif
+                                              kVsync, kFps, kAa, kAniso, kTextures},
                                              {kKeyboard, kPrompts, kRumble, kAim, kShare}};
 
 namespace {
@@ -167,6 +171,20 @@ constexpr COLORREF kTextHi = RGB(255, 255, 255);
 constexpr COLORREF kTextDis = RGB(84, 96, 122);
 constexpr COLORREF kRed = RGB(214, 32, 38);
 constexpr COLORREF kEmber = RGB(255, 178, 92);
+
+// the panel's colours: the game's night blue, or light for Setup's window on a desktop that is not in dark mode
+struct Theme {
+    Rgb top, bottom, tab_top, tab_bottom, button_top, button_bottom;
+    COLORREF frame, line, tab, row, row_line, text, value, info, disabled, arrow, hint, alert, focus;
+};
+constexpr Theme kNight{kTop, kBottom, {44, 62, 112}, {22, 32, 66}, {34, 52, 98}, {18, 28, 58},
+                       kSteelDim, RGB(58, 78, 122), RGB(30, 44, 84), RGB(36, 54, 100), RGB(46, 64, 108), kText,
+                       RGB(236, 240, 248), kSteel, kTextDis, kSteelDim, RGB(132, 148, 178), kEmber, kTextHi};
+constexpr Theme kDay{{246, 248, 252}, {222, 228, 238}, {255, 255, 255}, {232, 237, 246}, {250, 251, 254}, {214, 221, 234},
+                     RGB(120, 134, 160), RGB(168, 180, 202), RGB(206, 214, 228), RGB(255, 255, 255), RGB(196, 205, 221),
+                     RGB(28, 38, 60), RGB(16, 24, 42), RGB(70, 84, 112), RGB(150, 160, 178), RGB(96, 110, 138),
+                     RGB(78, 90, 116), RGB(176, 40, 20), RGB(190, 24, 32)};
+const Theme* theme = &kNight;  // kDay only while DrawPanel draws a light panel
 
 uint32_t Px(int r, int g, int b) { return 0xFF000000u | uint32_t(r) << 16 | uint32_t(g) << 8 | uint32_t(b); }
 uint32_t Px(COLORREF c) { return Px(GetRValue(c), GetGValue(c), GetBValue(c)); }
@@ -355,7 +373,7 @@ void Strip(Surface& s, RECT r, RECT panel) {
     int ph = std::max<int>(panel.bottom - panel.top - 1, 1);
     for (int y = c.top; y < c.bottom; y++) {
         float ty = float(y - panel.top) / ph;
-        int br = Lerp(kTop.r, kBottom.r, ty), bg = Lerp(kTop.g, kBottom.g, ty), bb = Lerp(kTop.b, kBottom.b, ty);
+        int br = Lerp(theme->top.r, theme->bottom.r, ty), bg = Lerp(theme->top.g, theme->bottom.g, ty), bb = Lerp(theme->top.b, theme->bottom.b, ty);
         for (int x = c.left; x < c.right; x++) {
             float tx = std::clamp((float(x - r.left) / w - 0.6f) / 0.4f, 0.0f, 1.0f);
             uint32_t& p = s.px[size_t(y) * s.w + x];
@@ -381,7 +399,7 @@ void Glyph(Surface& s, int x, int y, int size, int alpha = 255) {
 // the panel's frame: steel outside, a red line inside
 void Chrome(Surface& s, RECT r, int u) {
     int w = std::max(2, u / 22);
-    Frame(s, r, kSteelDim, w);
+    Frame(s, r, theme->frame, w);
     RECT in = r;
     InflateRect(&in, -w * 3, -w * 3);
     Frame(s, in, RGB(150, 22, 28), std::max(1, w / 2));
@@ -410,9 +428,9 @@ void Icon(Surface& s, int x, int y, int size, const uint32_t* px) {
 void DrawButton(Surface& s, Button& b, int u) {
     RECT r = b.rect;
     if (b.primary) HGradient(s, r, {214, 34, 40}, {120, 12, 18});
-    else VGradient(s, r, {34, 52, 98}, {18, 28, 58});
+    else VGradient(s, r, theme->button_top, theme->button_bottom);
     if (b.hover) Tint(s, r, RGB(255, 255, 255), 0.12f);
-    Frame(s, r, b.focused ? kTextHi : b.primary ? RGB(255, 140, 90) : kSteelDim, b.focused ? std::max(2, u / 16) : 1);
+    Frame(s, r, b.focused ? b.primary && theme == &kDay ? RGB(60, 4, 8) : theme->focus : b.primary ? RGB(255, 140, 90) : theme->frame, b.focused ? std::max(2, u / 16) : 1);
     HFONT f = Title(u * 52 / 100);
     SIZE ext{};
     HGDIOBJ old = SelectObject(s.dc, f);
@@ -422,7 +440,7 @@ void DrawButton(Surface& s, Button& b, int u) {
         DeleteObject(f);
         f = Title(u * 52 / 100 * room / ext.cx);
     }
-    Text(s, r, b.label, f, b.primary || b.focused ? kTextHi : kText, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    Text(s, r, b.label, f, b.primary ? kTextHi : b.focused ? theme->focus : theme->text, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     DeleteObject(f);
 }
 
@@ -875,10 +893,11 @@ SIZE PanelSize(const Panel& p, int u) {
 }
 
 void DrawPanel(Surface& s, Panel& p, int x, int y, int u) {
+    theme = p.light ? &kDay : &kNight;
     Layout l = Measure(p, u);
     SIZE size = PanelSize(p, u);
     p.rect = {x, y, x + size.cx, y + size.cy};
-    VGradient(s, p.rect, kTop, kBottom);
+    VGradient(s, p.rect, theme->top, theme->bottom);
     if (p.strip) Strip(s, {x, y, x + l.strip_w, y + size.cy}, p.rect);
     int bx = x + l.strip_w + l.pad, br = bx + l.body_w;
 
@@ -899,17 +918,17 @@ void DrawPanel(Surface& s, Panel& p, int x, int y, int u) {
         p.tab_rect[t] = r;
         bool shown = t == p.tab;
         if (shown) {
-            VGradient(s, r, {44, 62, 112}, {22, 32, 66});
+            VGradient(s, r, theme->tab_top, theme->tab_bottom);
             Fill(s, {r.left, r.bottom - std::max(3, u / 12), r.right, r.bottom}, kRed);
-            if (p.tab_focus) Frame(s, r, kTextHi, std::max(2, u / 16));
+            if (p.tab_focus) Frame(s, r, theme->focus, std::max(2, u / 16));
             FireText(s, r, tab_name, fb, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         } else {
-            Tint(s, r, RGB(30, 44, 84), 0.6f);
-            Text(s, r, tab_name, fb, kSteelDim, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            Tint(s, r, theme->tab, 0.6f);
+            Text(s, r, tab_name, fb, theme->arrow, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
     }
     DeleteObject(fb);
-    Fill(s, {bx, ty + th, br, ty + th + 1}, RGB(58, 78, 122));
+    Fill(s, {bx, ty + th, br, ty + th + 1}, theme->line);
 
     // the rows (the chat in their place)
     int y0 = y + l.header;
@@ -934,10 +953,10 @@ void DrawPanel(Surface& s, Panel& p, int x, int y, int u) {
             HGradient(s, r, {198, 30, 36}, {70, 10, 18});
             Fill(s, {r.left, r.top, r.left + std::max(4, u / 9), r.bottom}, kEmber);
         } else {
-            Tint(s, r, RGB(36, 54, 100), 0.45f);
-            Fill(s, {r.left, r.bottom - 1, r.right, r.bottom}, RGB(46, 64, 108));
+            Tint(s, r, theme->row, 0.45f);
+            Fill(s, {r.left, r.bottom - 1, r.right, r.bottom}, theme->row_line);
         }
-        COLORREF lc = row.disabled ? kTextDis : row.selected ? kTextHi : kText;
+        COLORREF lc = row.disabled ? theme->disabled : row.selected ? kTextHi : theme->text;
         RECT lr = r;
         lr.left += u * 4 / 10;
         Text(s, lr, row.label, sm ? fr_s : fr, lc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
@@ -946,7 +965,7 @@ void DrawPanel(Surface& s, Panel& p, int x, int y, int u) {
         if (row.arrows) {
             // > at the right edge, the value, < before it
             HFONT fa = Title(sm ? u * 40 / 100 : u * 50 / 100);
-            COLORREF ac = row.selected ? RGB(255, 214, 170) : kSteelDim;
+            COLORREF ac = row.selected ? RGB(255, 214, 170) : theme->arrow;
             int aw = sm ? u * 36 / 100 : u * 45 / 100;
             row.next = {vr.right - aw, r.top, vr.right, r.bottom};
             Text(s, row.next, ">", fa, ac, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
@@ -956,13 +975,13 @@ void DrawPanel(Surface& s, Panel& p, int x, int y, int u) {
             SIZE ext{};
             GetTextExtentPoint32A(s.dc, row.value.c_str(), int(row.value.size()), &ext);
             SelectObject(s.dc, old);
-            Text(s, tv, row.value, sm ? fv_s : fv, row.disabled ? kTextDis : row.selected ? kTextHi : RGB(236, 240, 248),
+            Text(s, tv, row.value, sm ? fv_s : fv, row.disabled ? theme->disabled : row.selected ? kTextHi : theme->value,
                  DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
             row.prev = {tv.right - ext.cx - u / 6 - aw, r.top, tv.right - ext.cx - u / 6, r.bottom};
             Text(s, row.prev, "<", fa, ac, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             DeleteObject(fa);
         } else if (!row.value.empty()) {
-            Text(s, vr, row.value, sm ? fv_s : fv, row.disabled ? kTextDis : row.selected ? RGB(255, 214, 170) : kSteel,
+            Text(s, vr, row.value, sm ? fv_s : fv, row.disabled ? theme->disabled : row.selected ? RGB(255, 214, 170) : theme->info,
                  DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
         }
     }
@@ -975,7 +994,7 @@ void DrawPanel(Surface& s, Panel& p, int x, int y, int u) {
         int ky = y0 + p.keys_slot * cu + u / 8;
         HFONT fk = Title(u * 44 / 100);
         Text(s, {bx + u * 4 / 10, ky, br, ky + u * 6 / 10}, "KEYBOARD AND MOUSE  -  CONTROLLER 1", fk,
-             p.keys_on ? kSteel : kTextDis, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+             p.keys_on ? theme->info : theme->disabled, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         DeleteObject(fk);
         int half = (kKeyCount + 1) / 2, colw = l.body_w / 2;
         int lh = std::min(u * 64 / 100, (8 * u - p.keys_slot * cu - u / 8 - u * 7 / 10) / half);  // above slot 8
@@ -984,11 +1003,11 @@ void DrawPanel(Surface& s, Panel& p, int x, int y, int u) {
         for (int k = 0; k < kKeyCount; k++) {
             int col = k / half, line = k % half;
             int kx = bx + col * colw, yy = ky + u * 7 / 10 + line * lh;
-            if (line % 2 == 0) Tint(s, {kx, yy, kx + colw - u / 6, yy + lh}, RGB(36, 54, 100), 0.25f);
+            if (line % 2 == 0) Tint(s, {kx, yy, kx + colw - u / 6, yy + lh}, theme->row, 0.25f);
             Text(s, {kx + u * 4 / 10, yy, kx + colw * 2 / 5, yy + lh}, kKeys[k].control, fn,
-                 p.keys_on ? kSteelDim : kTextDis, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                 p.keys_on ? theme->arrow : theme->disabled, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             Text(s, {kx + colw * 2 / 5, yy, kx + colw - u / 4, yy + lh}, kKeys[k].keys, fk2,
-                 p.keys_on ? kTextHi : kTextDis, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                 p.keys_on ? theme->value : theme->disabled, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         }
         DeleteObject(fn);
         DeleteObject(fk2);
@@ -1010,10 +1029,11 @@ void DrawPanel(Surface& s, Panel& p, int x, int y, int u) {
     // the hint
     HFONT fh = Body(u * 40 / 100);
     int hy = y0 + p.slots * u + l.buttons;
-    Text(s, {bx, hy, br, hy + l.footer}, p.hint, fh, p.hint_alert ? kEmber : RGB(132, 148, 178),
+    Text(s, {bx, hy, br, hy + l.footer}, p.hint, fh, p.hint_alert ? theme->alert : theme->hint,
          DT_LEFT | DT_VCENTER | DT_WORDBREAK);
     DeleteObject(fh);
     Chrome(s, p.rect, u);
+    theme = &kNight;
 }
 
 SIZE DialogSize(int u) { return {u * 11, u * 5}; }

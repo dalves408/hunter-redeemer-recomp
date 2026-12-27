@@ -253,7 +253,7 @@ void UpdatePipelines() {
         LOGR("shader list: the published pipelines are for another build, not kept");
         return;
     }
-    if (Keep(app::ExeDir() / "pipelines_online.bin", body))
+    if (Keep(app::CacheDir() / "pipelines_online.bin", body))
         LOGR("shader list: new pipelines fetched (%zu bytes), built at the next start", body.size());
 }
 #endif
@@ -276,7 +276,7 @@ void UpdateKeys() {
         LOGR("shader list: the published list is for another build, not kept");
         return;
     }
-    if (!Keep(app::ExeDir() / "shader_keys_online.bin", body)) return;
+    if (!Keep(app::CacheDir() / "shader_keys_online.bin", body)) return;
     // its new shaders are built now, in the background (the startup build read the old list)
     for (int tries = 0;; tries++) {
         int n = gpu::BuildOnlineKeys();
@@ -296,7 +296,7 @@ void UpdateKeys() {
 // the keys in shader_keys_online.bin, hashed as their "HRK1 <base64>" lines: the project has them, so they are not sent
 std::unordered_set<uint64_t> Published() {
     std::unordered_set<uint64_t> out;
-    FILE* f = _wfopen((app::ExeDir() / "shader_keys_online.bin").c_str(), L"rb");
+    FILE* f = _wfopen((app::CacheDir() / "shader_keys_online.bin").c_str(), L"rb");
     if (!f) return out;
     std::string d;
     char buf[65536];

@@ -101,6 +101,8 @@ inline std::atomic<int> g_movie_framing{int(MovieFraming::Measured)};
 inline std::atomic<uint64_t> g_movie_box{0};  // Box: x0, y0, x1, y1 in console pixels, 16 bits each
 
 std::filesystem::path ExeDir();
+std::filesystem::path CacheDir();  // what the game can make again: beside the rest, or cache/ in Recomp Launcher's {data}
+int Prepare(const std::vector<std::filesystem::path>& args);  // --prepare's (src/common/prepare.cpp); the exit code
 // the game in assets (game_files.cpp): its folder and this executable's xbe, from the extracted files or a disc
 // image (.iso), which it mounts as D:; false after telling the player what is missing
 struct GameFiles {

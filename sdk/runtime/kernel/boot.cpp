@@ -22,6 +22,12 @@
 #endif
 #include "xbe/xbe.h"
 
+#ifndef _WIN32
+namespace app {
+bool StartedWith(int fd);  // posix/window.cpp
+}
+#endif
+
 namespace dispatch {
 void Init();
 uint32_t EntryPoint();
@@ -228,8 +234,10 @@ void Relaunch(const char* exe) {
     std::vector<char*> argv;
     for (std::string& a : args) argv.push_back(a.data());
     argv.push_back(nullptr);
-    // the new game gets none of this one's files, sockets and devices
-    for (int fd = 3; fd < 4096; fd++) fcntl(fd, F_SETFD, FD_CLOEXEC);
+    // the new game gets none of this one's files, sockets and devices, only what this one was started with: an
+    // AppImage is unmounted when the pipe it gave its program closes
+    for (int fd = 3; fd < 4096; fd++)
+        if (!app::StartedWith(fd)) fcntl(fd, F_SETFD, FD_CLOEXEC);
     execv(path.c_str(), argv.data());
     LOGE("relaunch: cannot start %s (%d)", path.c_str(), errno);
     logx::Flush();

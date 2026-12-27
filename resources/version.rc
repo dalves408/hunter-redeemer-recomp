@@ -1,0 +1,39 @@
+// who made a program, what it is and its version, for Windows and antivirus programs. HR_PROGRAM: 1 Config.exe, 2 Setup's
+// texture download helper, else the game
+#include <winver.h>
+#include "version.h"
+#if HR_PROGRAM == 1
+#define HR_FILE "Config.exe"
+#define HR_WHAT "Hunter Redeemer Recomp - Settings"
+#elif HR_PROGRAM == 2
+#define HR_FILE "hunter_texture_download.exe"
+#define HR_WHAT "Hunter Redeemer Recomp - Setup's texture pack download"
+#else
+#define HR_FILE "HunterRedeemer.exe"
+#define HR_WHAT "Hunter Redeemer Recomp"
+#endif
+VS_VERSION_INFO VERSIONINFO
+FILEVERSION HR_VERSION
+PRODUCTVERSION HR_VERSION
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName", "dalves408/hunter-redeemer-recomp"
+            VALUE "FileDescription", HR_WHAT
+            VALUE "FileVersion", HR_VERSION_TEXT
+            VALUE "InternalName", HR_FILE
+            VALUE "OriginalFilename", HR_FILE
+            VALUE "ProductName", "Hunter Redeemer Recomp"
+            VALUE "ProductVersion", HR_VERSION_TEXT
+            VALUE "Comments", "Unofficial fan project: https://github.com/dalves408/hunter-redeemer-recomp"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 0x4B0
+    END
+END

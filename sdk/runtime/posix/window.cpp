@@ -18,6 +18,8 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 
+#include <fcntl.h>
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -362,12 +364,43 @@ std::filesystem::path ExeDir() {
         const char* files = SDL_GetAndroidExternalStoragePath();
         return std::filesystem::path(files ? files : SDL_GetAndroidInternalStoragePath());
 #endif
+        if (const char* home = std::getenv("HR_HOME"); home && *home) return std::filesystem::path(home);  // AppRun's choice
+        if (const char* data = std::getenv("RECOMPLAUNCHER_DATA"); data && *data) return std::filesystem::path(data);
         // an AppImage's own files are read only: the game and its saves are beside the image
         if (const char* image = std::getenv("APPIMAGE"); image && *image) return std::filesystem::path(image).parent_path();
         std::error_code ec;
         return std::filesystem::read_symlink("/proc/self/exe", ec).parent_path();
     }();
     return dir;
+}
+
+std::filesystem::path CacheDir() {
+#ifndef __ANDROID__
+    static const std::filesystem::path dir = [] {
+        std::filesystem::path d = ExeDir();
+        const char* data = std::getenv("RECOMPLAUNCHER_DATA");
+        if (!data || !*data || d != std::filesystem::path(data)) return d;
+        std::error_code ec;  // the launcher leaves {data}/cache out of its backups
+        std::filesystem::create_directories(d / "cache", ec);
+        return d / "cache";
+    }();
+    return dir;
+#else
+    return ExeDir();
+#endif
+}
+
+std::vector<int> g_started_with;  // the files open before main, set there
+bool StartedWith(int fd) { return std::find(g_started_with.begin(), g_started_with.end(), fd) != g_started_with.end(); }
+
+// the files that come with the game (shader_keys.bin, pipelines.bin): an AppImage has them inside, by the program
+std::filesystem::path ShippedDir() {
+#ifdef __ANDROID__
+    return ExeDir();  // MainActivity puts them there at each start
+#else
+    std::error_code ec;
+    return std::filesystem::read_symlink("/proc/self/exe", ec).parent_path();
+#endif
 }
 
 int Instance() {
@@ -602,6 +635,10 @@ int Run() {
     SDL_SetHint(SDL_HINT_APP_NAME, Narrow(kGame.title).c_str());
     SDL_SetHint(SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "0");
     SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+#ifdef __ANDROID__
+    // SDL lets a resizable window turn to portrait, over the manifest's sensorLandscape
+    SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight");
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS)) {
         LOGE("window: SDL's video did not start: %s", SDL_GetError());
         logx::Flush();
@@ -688,6 +725,17 @@ int Run() {
             else SDL_StopTextInput(g_window);
             typing = now;
         }
+        // a 120 Hz screen at 60 saves about 8% of the power, for a game held to 60 frames
+        static int slow = -1;
+        if (int want = Get().fps_cap == 60 || Get().fps_cap == 30; want != slow) {
+            auto* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+            auto activity = static_cast<jobject>(SDL_GetAndroidActivity());
+            jclass cls = env->GetObjectClass(activity);
+            env->CallStaticVoidMethod(cls, env->GetStaticMethodID(cls, "slowScreen", "(Z)V"), jboolean(want));
+            env->DeleteLocalRef(cls);
+            env->DeleteLocalRef(activity);
+            slow = want;
+        }
 #else
         for (bool got = SDL_WaitEventTimeout(&e, RunTimers()); got && !g_quit; got = SDL_PollEvent(&e)) Handle(e);
 #endif
@@ -768,6 +816,10 @@ void ImGui_ImplWin32_NewFrame() {
     g_imgui_time = now;
 }
 
+namespace setup {  // src/common/setup_linux.cpp: Setup inside the AppImage; -1 starts the game
+int Main(const std::vector<std::string>& args);
+}
+
 #ifdef XBE_PROFILE_RECORD
 extern "C" int __llvm_profile_write_file(void);
 extern "C" void __llvm_profile_set_filename(const char*);
@@ -785,6 +837,12 @@ int main(int argc, char** argv) {
         }
     }).detach();
 #endif
+#ifndef __ANDROID__
+    if (argc > 1 && !std::strcmp(argv[1], "--prepare")) return app::Prepare({argv + 2, argv + argc});
+    if (int r = setup::Main({argv + 1, argv + argc}); r >= 0) return r;
+#endif
+    for (int fd = 3; fd < 4096; fd++)
+        if (fcntl(fd, F_GETFD) >= 0) app::g_started_with.push_back(fd);
     app::g_args.assign(argv + 1, argv + argc);
 #ifdef __ANDROID__
     std::erase_if(app::g_args, [](const std::string& a) {  // app::Restart's

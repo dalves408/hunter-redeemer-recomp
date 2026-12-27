@@ -7,6 +7,16 @@ The recomp loads the game's own Xbox Live costume packs (the two official "Costu
 `tools/hr_dlc.py` load the same way. They appear at character select next to the official costumes (Up/Down on a hunter
 cycles them) and play in the game like any other costume.
 
+To install packs from a zip, open the settings menu's EXTRAS tab and choose **Install DLC from a zip file**. The zip's
+name and folders don't matter (`src/common/dlc.cpp`, `InstallZip`): a pack is any folder in it with `content.jam`,
+`contentimage.xbx` and a `ContentMeta.xbx` of this game. The console's signature in that header is ignored, as each
+console writes its own; the SHA-1s the pack lists for its own files must match. Restart the game to use new packs.
+
+Without a zip, put the pack's folder anywhere in `hdd\E\TDATA` (or a `TDATA` folder beside the game). Each start, and
+Setup, reads its `ContentMeta.xbx` and moves its three files to `hdd\E\TDATA\5655002d\$c\5655002d<offering>`
+(`src/common/dlc.cpp`). A pack that is installed already is never replaced, and the log says what was moved or why a
+pack can't be used.
+
 Tested: a third pack ("Costume Set #3", offering 3) with a recoloured Kaylie lists, selects and plays. The official
 Set #1 costume beside it keeps its own textures (texture names are per costume folder).
 

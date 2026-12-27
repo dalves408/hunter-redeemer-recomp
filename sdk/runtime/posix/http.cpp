@@ -41,6 +41,8 @@ long HttpRequest(const std::string& url, const std::string* form, std::string* b
 #include <curl/curl.h>
 #include <dlfcn.h>
 
+#include <cstdio>
+
 #include "core/log.h"
 
 namespace {
@@ -111,5 +113,44 @@ long HttpRequest(const std::string& url, const std::string* form, std::string* b
     if (c->perform(h) == CURLE_OK) c->getinfo(h, CURLINFO_RESPONSE_CODE, &status);
     c->cleanup(h);
     return status;
+}
+
+long HttpDownload(const std::string& url, const std::string& path, const std::function<bool(uint64_t)>& at) {
+    struct Out {
+        FILE* f;
+        uint64_t n;
+        const std::function<bool(uint64_t)>& at;
+    };
+    const Curl* c = Library();
+    CURL* h = c ? c->init() : nullptr;
+    FILE* f = h ? std::fopen(path.c_str(), "ab") : nullptr;
+    if (!f) {
+        if (h) c->cleanup(h);
+        return 0;
+    }
+    std::fseek(f, 0, SEEK_END);
+    Out out{f, uint64_t(std::ftell(f)), at};
+    auto take = +[](char* p, size_t size, size_t n, void* user) -> size_t {
+        auto* o = static_cast<Out*>(user);
+        size_t got = std::fwrite(p, size, n, o->f) * size;
+        o->n += got;
+        return o->at(o->n) ? got : 0;
+    };
+    c->setopt(h, CURLOPT_URL, url.c_str());
+    c->setopt(h, CURLOPT_USERAGENT, "HunterRedeemer");
+    c->setopt(h, CURLOPT_FOLLOWLOCATION, 1L);
+    c->setopt(h, CURLOPT_FAILONERROR, 1L);
+    c->setopt(h, CURLOPT_NOSIGNAL, 1L);
+    c->setopt(h, CURLOPT_CONNECTTIMEOUT, 15L);
+    c->setopt(h, CURLOPT_LOW_SPEED_LIMIT, 100L);
+    c->setopt(h, CURLOPT_LOW_SPEED_TIME, 30L);
+    c->setopt(h, CURLOPT_RESUME_FROM_LARGE, curl_off_t(out.n));
+    c->setopt(h, CURLOPT_WRITEFUNCTION, take);
+    c->setopt(h, CURLOPT_WRITEDATA, &out);
+    long status = 0;
+    bool ok = c->perform(h) == CURLE_OK;
+    if (ok) c->getinfo(h, CURLINFO_RESPONSE_CODE, &status);
+    c->cleanup(h);
+    return std::fclose(f) == 0 && ok ? status : 0;
 }
 #endif

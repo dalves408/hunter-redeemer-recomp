@@ -1,0 +1,3 @@
+1 ICON "../resources/hunter_redeemer.ico"
+#define HR_PROGRAM 2
+#include "../resources/version.rc"

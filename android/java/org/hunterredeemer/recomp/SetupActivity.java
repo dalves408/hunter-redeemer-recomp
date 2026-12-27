@@ -1,6 +1,7 @@
 package org.hunterredeemer.recomp;
 
 import android.app.Activity;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.net.Uri;
@@ -86,8 +87,16 @@ public class SetupActivity extends Activity {
                 + "It is copied into the app's folder, so you need free space for it. Play with the controls on the screen or a controller.", 16);
         mPick = new Button(this);
         mPick.setText("Choose the disc image");
-        mPick.setOnClickListener(v -> startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
-                .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), PICK));
+        mPick.setOnClickListener(v -> {
+            try {
+                startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT)
+                        .addCategory(Intent.CATEGORY_OPENABLE).setType("*/*"), PICK);
+            } catch (ActivityNotFoundException e) {  // some Android TV boxes
+                folder().mkdirs();
+                mStatus.setText("This device has no file picker. Copy the disc image from a PC to " + folder()
+                        + "/game.iso and start the game again.");
+            }
+        });
         col.addView(mPick);
         mBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         mBar.setMax(1000);

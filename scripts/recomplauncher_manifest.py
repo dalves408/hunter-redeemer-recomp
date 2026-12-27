@@ -1,16 +1,18 @@
 """RecompLauncher manifest (recomplauncher.json) and release ZIP for Hunter: The Reckoning - Redeemer.
 
     python -I scripts/recomplauncher_manifest.py --version 1.0.0 [--build out/build/release] [--out installer/Output]
-    python -I scripts/recomplauncher_manifest.py --json-only            # print the manifest
+    python -I scripts/recomplauncher_manifest.py --json-only [--linux]  # print the manifest
 
 Writes <build>/recomplauncher.json (the installer ships it too) and
 <out>/HunterRedeemer-v<version><suffix>-Windows-x64.zip (+ .sha256) holding the game, its HLSL compiler,
-hunter_import.exe, the icon and recomplauncher.json. See https://recomplauncher.com/sdk; the manifest follows
+the icon and recomplauncher.json. See https://recomplauncher.com/sdk; the manifest follows
 https://recomplauncher.com/schema/recomplauncher.json (inputs, not the deprecated top-level game).
 
 Start:    HunterRedeemer.exe (one executable: the recompiled code and the C runtime are linked in).
 Input:    the player's Xbox disc image or extracted folder (default.xbe check; the Redump USA dump for the verified badge).
-Prepare:  hunter_import --prepare copies and verifies the game files into {install}/assets, where the game reads them.
+Prepare:  the same program, --prepare: copies and verifies the game files into assets/, where the game reads them.
+Folders:  on Linux everything the game writes goes in the launcher's {data} (RECOMPLAUNCHER_DATA). On Windows it stays
+          beside the game ({install}), where the releases before 1.0.4 have the players' saves, settings and textures.
 Settings: settings.toml beside the game (TOML, top-level keys; string values keep their quotes).
 Saves:    the Xbox hard disk beside the game, hdd/E/UDATA/5655002d. Logs: logs/ beside the game.
 """
@@ -23,8 +25,9 @@ from pathlib import Path
 
 PROGRAM = 'HunterRedeemer.exe'
 COMPILER = 'hr_d3dcompiler_47.dll'
-IMPORTER = 'hunter_import.exe'
 ICON = 'hunter_redeemer.ico'
+# the Linux release: the launcher unpacks the AppImage (or the .tar.gz of the same folder) and starts its AppRun
+APPIMAGE = 'HunterRedeemer-Recomp-x86_64.AppImage'
 TITLE_ID = '5655002d'
 
 
@@ -39,7 +42,8 @@ def row(identifier, label, key, choices, default, help_text, group='Video'):
     }
 
 
-def manifest():
+def manifest(linux=False):
+    home = '{data}' if linux else '{install}'
     on_off = [('Off', 'false'), ('On', 'true')]
     settings = [
         row('display_mode', 'Display mode', 'display_mode',
@@ -48,7 +52,8 @@ def manifest():
         row('widescreen', 'Widescreen', 'widescreen', [('Off (4:3)', 'false'), ('On', 'true')], 'true',
             'Draws the game as wide as your screen: more of the scene at the sides, the HUD and menus kept 4:3 in the middle.'),
         row('render_scale', 'Render scale', 'render_scale',
-            [('1x (Xbox resolution)', '1'), ('2x', '2'), ('3x', '3'), ('4x', '4'), ('5x', '5')],
+            [('1x (Xbox resolution)', '1'), ('2x', '2'), ('3x', '3'), ('4x', '4'), ('5x', '5'),
+             ('Match the screen', '0')],
             '1', "How sharp the game is drawn: a multiple of the Xbox's 480 lines."),
         row('fps_cap', 'Frame rate', 'fps_cap',
             [('30', '30'), ('60', '60'), ('Screen refresh', '1'), ('Uncapped', '0')],
@@ -60,13 +65,17 @@ def manifest():
             [('As the game sets it', '0'), ('2x', '2'), ('4x', '4'), ('8x', '8'), ('16x', '16')],
             '0', 'Keeps floors and walls sharp at shallow angles.'),
         row('custom_textures', 'Hi-res textures', 'custom_textures', on_off, 'true',
-            'The 4x texture pack, when it is installed (the Setup task, or the texture pack Setup).'),
+            'The 4x texture pack, when it is installed (the README says how).'),
+        row('button_prompts', 'Button prompts', 'button_prompts',
+            [('Match what you play with', '0'), ('Xbox', '1'), ('PlayStation', '2'), ('Nintendo', '3'),
+             ('Keyboard and mouse', '4')],
+            '0', 'The buttons the game and its menus show.', 'Controls'),
         row('vibration', 'Vibration', 'vibration', on_off, 'true', 'Controller rumble.', 'Controls'),
         row('keyboard', 'Keyboard and mouse', 'keyboard', on_off, 'true',
             'Play as controller 1 with the keyboard: WASD to move, arrows to aim, Space to attack, Q to cancel, Enter for Start. Esc asks to quit, F1 opens the settings.',
             'Controls'),
     ]
-    saves = '{install}/hdd/E/UDATA/' + TITLE_ID
+    saves = home + '/hdd/E/UDATA/' + TITLE_ID
     return {
         '$schema': 'https://recomplauncher.com/schema/recomplauncher.json',
         'format': 1,
@@ -83,44 +92,47 @@ def manifest():
             # badge; check.ids reads only Xbox 360 discs, so this is the original Xbox's way to count as verified
             'dumps': [{'name': 'Hunter: The Reckoning: Redeemer (USA)', 'size': 7825162240, 'crc32': 'df0f5154'}],
         }],
-        'start': {'program': [PROGRAM]},
+        'start': {'program': [PROGRAM, APPIMAGE, 'AppRun'], 'opens': 'game'},
         'prepare': {
-            'program': [IMPORTER],
-            'args': ['--prepare', '{input:game}', '{install}/assets'],
+            'program': [PROGRAM, APPIMAGE, 'AppRun'],
+            'args': ['--prepare', '--game={input:game}', '--out=' + home + '/assets'],
             'label': 'Game files from your disc',
-            'done': ['{install}/assets/default.xbe', '{install}/assets/Media/menu.jam'],
+            'done': [home + '/assets/default.xbe', home + '/assets/Media/menu.jam'],
+            'keeps_copy': True,  # a complete copy is kept: an update never asks for the disc again
         },
         'config': [{
             'id': 'main',
             'format': 'toml',
-            'file': [{'path': '{install}/settings.toml'}],
+            'file': [{'path': home + '/settings.toml'}],
             'new': {key: value for r in settings for key, value in r['defaults'].items()},
         }],
         'settings': settings,
         'saves': [saves],
+        # the Android app's saves, through its save door (android/AndroidManifest.xml): the same files in the same order
+        'android_saves_shared': True,
         'folders': {
             'saves': [{'path': saves}],
-            'logs': [{'path': '{install}/logs'}],
-            'data': [{'path': '{install}'}],
-            'textures': [{'path': '{install}/textures/replacement'}],
+            'game': [{'path': home + '/assets'}],
+            'logs': [{'path': home + '/logs'}],
+            'data': [{'path': home}],
+            'textures': [{'path': home + '/textures/replacement'}],
         },
         'actions': [
             {'id': 'saves', 'label': 'Saves', 'help': 'Your saved games.', 'open': 'saves'},
             {'id': 'logs', 'label': 'Logs', 'help': 'A log of each time the game ran.', 'open': 'logs'},
             {'id': 'open-textures', 'label': 'Open the hi-res texture folder', 'open': 'textures',
-             'help': 'Where the texture pack installers put the hi-res textures.'},
+             'help': 'Where the hi-res textures go.'},
+        ] + ([] if linux else [
             {'id': 'clear-downloads', 'label': 'Delete saved texture downloads', 'clear': 'data/downloads',
              'help': 'Texture pack downloads you chose to keep for repairs (Setup deletes them by default). '
                      'The installed textures stay.'},
-        ],
+        ]),
         'exit_codes': {
             '0': 'ok',
-            '2': 'Your copy of the game could not be found. Pick it again on the game\'s page.',
-            '3': 'That file is not an Xbox disc image.',
-            '4': 'That is not the supported version of Hunter: The Reckoning - Redeemer (the Xbox USA release).',
-            '5': 'The disc image is damaged or incomplete.',
-            '6': 'The game files could not be written to the game\'s folder. Check free space.',
+            '1': 'The game could not start. The newest log says why: press Logs on the game\'s page.',
         },
+        'system': {'windows': {'version': '10', 'graphics': {'d3d11': '11_0'}},
+                   'linux': {'glibc': '2.35', 'graphics': {'vulkan': '1.1'}}},
         'looks': {'graphics': 'd3d11', 'lines': 480},
     }
 
@@ -130,12 +142,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--version', default='1.0.0', help='release version, e.g. 1.0.0')
     parser.add_argument('--build', type=Path, default=here / 'out' / 'build' / 'release')
-    parser.add_argument('--importer', type=Path, default=here / 'out' / 'installer' / IMPORTER)
     parser.add_argument('--out', type=Path, default=here / 'installer' / 'Output')
     parser.add_argument('--suffix', default='', help='added to the ZIP name, e.g. -test1')
     parser.add_argument('--json-only', action='store_true', help='print recomplauncher.json and exit')
+    parser.add_argument('--linux', action='store_true', help="with --json-only: the Linux packages' one")
     args = parser.parse_args()
-    text = json.dumps(manifest(), indent=2) + '\n'
+    text = json.dumps(manifest(args.linux), indent=2) + '\n'
     if args.json_only:
         sys.stdout.write(text)
         return
@@ -144,7 +156,6 @@ def main():
     archive = args.out / f'HunterRedeemer-v{args.version}{args.suffix}-Windows-x64.zip'
     with zipfile.ZipFile(archive, 'w', compression=zipfile.ZIP_DEFLATED) as package:
         package.write(args.build / PROGRAM, PROGRAM)
-        package.write(args.importer, IMPORTER)
         package.write(here / 'resources' / ICON, ICON)
         # Microsoft's HLSL compiler under a name of the game's own (sdk/runtime/gpu/hlsl.h): Proton's d3dcompiler_47
         # cannot build the game's shaders (a black screen with sound)
@@ -152,9 +163,10 @@ def main():
         # the shader keys: the game builds their shaders at its first start, so no scene stalls compiling them
         if (here / 'installer' / 'shader_keys.bin').exists():  # kept out of git: it holds the game's shader programs
             package.write(here / 'installer' / 'shader_keys.bin', 'shader_keys.bin')
+        package.write(here / 'sdk' / 'THIRD_PARTY.txt', 'THIRD_PARTY.txt')
         package.writestr('recomplauncher.json', text)
     digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-    archive.with_name(archive.name + '.sha256').write_text(f'{digest}  {archive.name}\n')
+    archive.with_name(archive.name + '.sha256').write_text(f'{digest}  {archive.name}\n', newline='\n')
     print(f'recomplauncher.json: {args.build / "recomplauncher.json"}')
     print(f'RecompLauncher ZIP: {archive}\nSHA-256: {digest}')
 

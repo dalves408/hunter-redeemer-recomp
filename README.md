@@ -2,8 +2,8 @@
 
 [![Join the Discord](https://img.shields.io/badge/Discord-Join%20the%20community-5865F2?logo=discord&logoColor=white)](https://discord.gg/3PEbG27wYU)
 
-An unofficial native Windows port of the original Xbox game *Hunter: The Reckoning - Redeemer* (Vivendi / High Voltage,
-2003), made by statically recompiling its `default.xbe` to x64 C++ with the
+An unofficial native Windows, Linux and Android port of the original Xbox game *Hunter: The Reckoning - Redeemer* (Vivendi / High Voltage,
+2003), made by statically recompiling its `default.xbe` to C++ with the
 [Xbox XBE Recomp](https://github.com/TGP482/XboxXBE-Recomp) SDK (copied into `sdk/` and changed here).
 
 > [!NOTE]
@@ -13,7 +13,8 @@ An unofficial native Windows port of the original Xbox game *Hunter: The Reckoni
 ## Features
 
 - Runs natively on Windows 10 and 11 (64-bit): one executable and its shader compiler, nothing to install, nothing
-  compiled on your PC
+  compiled on your PC. Also on 64-bit Linux and Steam Deck, and on Android phones, tablets and handhelds (Vulkan)
+- **Touch controls** on Android: move, size, show or hide each one
 - **Render scale** 1x (the Xbox's 480 lines) to 5x, or the screen's own resolution, SMAA Ultra anti-aliasing, anisotropic filtering
 - **True widescreen** (16:9, 16:10, 21:9): gameplay drawn wide with the game's own cameras widened, the HUD kept in
   shape; the main menu filled edge to edge; movies and menus framed without stretching
@@ -21,9 +22,12 @@ An unofficial native Windows port of the original Xbox game *Hunter: The Reckoni
 - Gamepads through SDL3 (Xbox, PlayStation, Switch; hot plug, rumble), or keyboard and mouse (aim at the cursor; a red crosshair in play)
 - **Button prompts** follow what you play with: Xbox, PlayStation or Nintendo buttons, or the keys
 - **Online play** for up to 4 players on up to 4 PCs (lockstep, as on one Xbox): a lobby with chat (keyboard, a
-  pad's letter wheel, or your phone), couch players on each PC, everyone plays on the host's saves
-- The game's **Xbox Live costume packs** load from `hdd\E\TDATA`, and new ones can be made (`docs/DLC.md`,
-  `docs/MODELS.md`: Blender import and export of the hunters)
+  pad's letter wheel, or your phone), couch players on each PC, everyone plays on the host's saves; Windows, Linux and
+  Android play together
+- The game's **Xbox Live costume packs** load, and new ones can be made (`docs/DLC.md`, `docs/MODELS.md`: Blender import
+  and export of the hunters). In the game, F1 (Back on Android) > **EXTRAS** > **Install DLC from a zip file** takes
+  any zip with the packs in it. Or put a pack's folder in `hdd\E\TDATA`: the game, and Setup, move it to where it
+  belongs. Nothing needs signing, and packs from any console work. Up/Down on a hunter at character select changes costume
 - In-game **F1** settings and **Config.exe** outside the game, in the look of the game's own menus
 - Shaders built ahead of play, so no scene stutters compiling them
 - An optional **hi-res texture pack** (BC7): the game's textures upscaled 4x with their alpha, gradients and colours
@@ -39,14 +43,54 @@ An unofficial native Windows port of the original Xbox game *Hunter: The Reckoni
    `HunterRedeemer-HiRes-Textures-<n>-Setup.exe` adds it to an installed game. Either one uses `texture-01.bin`
    from beside it instead of downloading, when it is there.
 
-Or add it to [Recomp Launcher](https://recomplauncher.com) with the `HunterRedeemer-v<version>-Windows-x64.zip`.
+Or install it from [Recomp Launcher](https://recomplauncher.com), which uses `HunterRedeemer-v<version>-Windows-x64.zip`.
 
 Without Setup: unzip `HunterRedeemer-v<version>-Windows-x64.zip` into a folder you can write to, put your disc image
 (`.iso` or `.xiso`, any name) beside `HunterRedeemer.exe`, and start it. With no copy found, the game asks for your
 disc image or game folder and remembers it (`game_path.txt`). The hi-res textures need the texture Setup.
 
-Linux and Steam Deck: add `HunterRedeemer.exe` to Steam as a non-Steam game and run it with Proton; no protontricks
-or launch options are needed. A native Linux version is planned.
+### Linux and Steam Deck
+
+One file is both Setup and the game.
+
+1. Download `HunterRedeemer-Recomp-<version>-x86_64.AppImage`, make it executable (file properties, or `chmod +x`)
+   and open it.
+2. Setup suggests `~/Games/Hunter Redeemer`; choose another folder if you like. Choose your disc image (`.iso`, `.xiso`)
+   or the folder with its files.
+3. Optional: turn on **Hi-res textures** (about 1.7 GB download). **Menu entries** adds the game and its settings to your
+   applications menu.
+4. Press **INSTALL**, then **PLAY**.
+
+That folder then holds everything: the AppImage, the game files, saves, settings and logs. Open the AppImage in it, or
+the menu entry, to play. To update, open the newer AppImage and press **UPDATE**: saves, settings and game files stay. To
+remove the game, delete the folder. Options: `--setup` opens Setup again, `--settings` the settings, and
+`--install=<folder> --game=<disc image> [--textures] [--no-menu]` installs without a window.
+
+On a Steam Deck, install in Desktop Mode, then add the installed `HunterRedeemer.AppImage` to Steam as a non-Steam game.
+
+It needs a graphics driver with Vulkan 1.1 and a distribution from 2022 or newer (glibc 2.35).
+`HunterRedeemer-Recomp-v<version>-Linux-x64.tar.gz` is the same without an AppImage: unpack it into a folder of its own
+and run `AppRun`; it has no Setup, put your disc image beside it or choose it when the game asks. The Windows version
+still runs under Proton as well.
+
+### Android
+
+Needs Android 11 or newer, a 64-bit ARM processor, Vulkan 1.1, and up to 8 GB of free space for your disc image.
+
+1. Copy your disc image (`.iso` or `.xiso`) to the device.
+2. Open `HunterRedeemer-<version>-Android-arm64.apk` on it and let Android install it (it asks once to allow apps from
+   that source).
+3. Start the game and choose the disc image. It is copied into the app's folder; you can delete the first one after.
+
+Play with a controller or the on-screen controls. The menu button, Back, or Back + Start on a controller opens the
+settings. To update, install the new APK over the old one: saves and settings stay. Removing the app deletes them.
+
+### Hi-res textures on Linux and Android
+
+On Linux, Setup installs the pack (open the AppImage with `--setup` to add it later). By hand, or on Android: download `texture-01.bin` from [textures-1](../../releases/tag/textures-1)
+(1.7 GB; it is a 7z archive) and extract it with 7-Zip or p7zip beside the game, which gives `textures/replacement`
+there. On Android do that on a PC and copy the `textures` folder over USB to
+`Android/data/org.hunterredeemer.recomp/files`; the graphics chip must support BC textures, as most Snapdragon devices do.
 
 Sharing new shaders: after the first shader build the game asks once (A yes, B no). With yes it sends the shaders
 your PC builds that the game does not ship yet to the project, and downloads the project's newest shader list at each
@@ -92,13 +136,15 @@ for 4 and the costume packs. See [docs/STATUS.md](docs/STATUS.md) for what was v
 
 ## Shipping
 
-The packages, built by `scripts\build_installer.ps1` (the texture ones once a pack is built), following RedCard 2003's
+The Windows packages are built by `scripts\build_installer.ps1` (the texture ones once a pack is built), following RedCard 2003's
 release:
 
 | Package | What it holds |
 |---|---|
-| `HunterRedeemer-Setup-<version>.exe` (Inno Setup) | Installs `HunterRedeemer.exe`, `Config.exe` (the settings outside the game, with its own Start menu shortcut), the icon and `recomplauncher.json`, then copies the game files from the player's disc image or folder into `assets\` with `hunter_import.exe` (run from Setup, not installed). An update keeps the game files and saves. |
-| `HunterRedeemer-v<version>-Windows-x64.zip` (Recomp Launcher) | `HunterRedeemer.exe`, `hunter_import.exe`, the icon and `recomplauncher.json`. The launcher runs `hunter_import --prepare <disc> {install}/assets`, then the game. |
+| `HunterRedeemer-Setup-<version>.exe` (Inno Setup) | Installs `HunterRedeemer.exe`, `Config.exe` (the settings outside the game, with its own Start menu shortcut), the icon and `recomplauncher.json`, then copies the game files from the player's disc image or folder into `assets\` with the game's own `--prepare`. An update keeps the game files and saves. |
+| `HunterRedeemer-v<version>-Windows-x64.zip` (Recomp Launcher) | `HunterRedeemer.exe`, its shader compiler and keys, the icon and `recomplauncher.json`. The launcher runs `HunterRedeemer.exe --prepare --game=<disc> --out={install}/assets` once (`src/common/prepare.cpp`), then the game. |
+| `HunterRedeemer-Recomp-<version>-x86_64.AppImage`, `HunterRedeemer-Recomp-v<version>-Linux-x64.tar.gz` | The Linux version, both the same folder (`scripts/linux/package.sh`). Under Recomp Launcher they set up with the same `--prepare`, and keep everything they write in its data folder for the game (`RECOMPLAUNCHER_DATA`). |
+| `HunterRedeemer-<version>-Android-arm64.apk` | The Android version (`scripts/build_android.sh`, without `HR_DEBUGGABLE`), signed with the project's own key: a phone updates the app only from the same one. |
 | `HunterRedeemer-HiRes-Textures-<n>-Setup.exe` | The hi-res texture pack on its own, for a game already installed (finds it beside itself, where the game Setup installed it, or asks). |
 | `texture-01.bin` ... (the `textures-<n>` release) | The hi-res texture pack, as Auto Modellista Recomp ships its own: 7z parts under 2 GB, on a prerelease of [dalves408/hunter-redeemer-recomp](https://github.com/dalves408/hunter-redeemer-recomp) so the update check never sees it. |
 
@@ -112,9 +158,9 @@ against the pack's `manifest.txt` and only then swap it in as `textures\replacem
 revisions can ship as a small update (`--patch-from`). The launcher's manifest has the Hi-res textures setting, an
 action that opens the texture folder and one that deletes kept downloads.
 
-`hunter_import.exe` checks `default.xbe` against this build's SHA-256 and every file's size (`installer/manifest.h`,
+The game's own `--prepare` (`src/common/prepare.cpp`; run by Setup and Recomp Launcher) checks `default.xbe` against this build's SHA-1 and every file's size (`installer/manifest.h`,
 from `installer/gen_manifest.py`), writes to a staging folder and swaps it in, so a failed copy never leaves half a
-game. Its exit codes: 2 not found, 3 not an Xbox disc image, 4 wrong game or version, 5 missing or damaged files,
+game. The exit codes: 2 not found, 3 not an Xbox disc image, 4 wrong game or version, 5 missing or damaged files,
 6 cannot write. Nothing is ever compiled on the player's PC.
 
 ## Building
@@ -153,8 +199,8 @@ fits.
 **Esc** asks "Do you want to quit?". **F1** (or Back + Start on a gamepad) opens the settings, in two tabs (Tab,
 Page Up/Down or the triggers switch them):
 
-- **VIDEO**: render scale (1x, the Xbox's 480 lines, to 5x, or Match the screen), display mode (Windowed or Fullscreen), widescreen (on by
-  default: gameplay is drawn as wide as the screen, at full sharpness, the game's own cameras widened so more shows at
+- **VIDEO**: render scale (1x, the Xbox's 480 lines, to 5x, or Match the screen), display mode (Windowed or Fullscreen; not on Android, which is always full screen), widescreen (on by
+  default, always on Android: gameplay is drawn as wide as the screen, at full sharpness, the game's own cameras widened so more shows at
   the sides and the HUD kept 4:3 in the middle; in-engine cutscenes, drawn 16:9 in the console's 4:3 frame, are cut
   to that band to fill the screen; movies, the legal screens, menus and the character select stay 4:3, cut only to
   the picture inside any black borders; `src/game/hooks.cpp`, `HudSqueeze` and `MeasurePicture` in
@@ -178,7 +224,7 @@ each drawn menu as a BMP there, for checking the menus without a screen capture.
   hooks, and the XDK 5558 data in `xdk/5558/`.
 - `src/common/`: the game's info, the Esc / F1 menus (`overlay.cpp`) and their look, shared with Config.exe
   (`hunter_ui.cpp`). `src/config/`: Config.exe. `src/game/`: hooks into the game's code.
-- `installer/`: the Inno Setup script, `hunter_import.c` and its manifest. `scripts/`: the build and packaging.
+- `installer/`: the Inno Setup script and the manifest of the game files. `scripts/`: the build and packaging.
 - `resources/`: the icon and the menus' art, made by `art/make_icons.py` and `art/make_ui.py` from the USA Xbox
   cover and Prima's strategy guide (scans in `art/source/`, not in the repository; the scripts write the 20 icon
   choices to `art/icons/`, number 19 is the one in use). `installer/art/`: Setup's side, corner and background images.
